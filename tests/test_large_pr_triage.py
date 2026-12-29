@@ -431,6 +431,166 @@ class TestTriagePR(unittest.TestCase):
                     self.mod.run_triage("https://github.com/acme/web/pull/42", output_dir=Path(tmp) / "o2")
                 self.assertIn("gh auth login", str(ctx.exception))
 
+    def test_parse_json_stream_handles_single_and_paginated_arrays(self):
+        self.assertEqual(self.mod._parse_json_stream(""), [])
+        self.assertEqual(self.mod._parse_json_stream('[{"a": 1}]'), [{"a": 1}])
+        self.assertEqual(
+            self.mod._parse_json_stream('[{"a": 1}][{"a": 2}, {"a": 3}]'),
+            [{"a": 1}, {"a": 2}, {"a": 3}],
+        )
+
+    def test_build_gitlab_unified_diff_handles_added_deleted_renamed_and_counts(self):
+        big_lines = "\n".join(f"+line {i}" for i in range(420))
+        entries = [
+            {
+                "old_path": "migrations/002.sql",
+                "new_path": "migrations/002.sql",
+                "new_file": True,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "@@ -0,0 +1,2 @@\n+CREATE TABLE invoices (id INT);\n+CREATE INDEX idx ON invoices(id);\n",
+            },
+            {
+                "old_path": "src/legacy.py",
+                "new_path": "src/legacy.py",
+                "new_file": False,
+                "renamed_file": False,
+                "deleted_file": True,
+                "diff": "@@ -1,2 +0,0 @@\n-def old():\n-    return 1\n",
+            },
+            {
+                "old_path": "src/old_billing.py",
+                "new_path": "src/billing.py",
+                "new_file": False,
+                "renamed_file": True,
+                "deleted_file": False,
+                "diff": f"@@ -1,1 +1,421 @@\n-old\n{big_lines}\n",
+            },
+        ]
+        unified, files, additions, deletions = self.mod._build_gitlab_unified_diff(entries)
+        self.assertEqual(len(files), 3)
+        self.assertEqual(additions, 422)
+        self.assertEqual(deletions, 3)
+        self.assertIn("--- /dev/null", unified)
+        self.assertIn("+++ /dev/null", unified)
+        self.assertIn("rename to src/billing.py", unified)
+
+        buckets = self.mod.split_and_cap_diff(unified, max_lines_per_file=400, platform="gitlab")
+        self.assertIn("CREATE TABLE invoices", buckets["critical"])
+        self.assertIn("glab mr diff", buckets["core"])
+        self.assertIn("src/legacy.py", buckets["core"])
+
+    def test_run_triage_end_to_end_mocked_glab(self):
+        mr_meta = {
+            "iid": 17,
+            "title": "Add billing webhooks",
+            "description": "",
+            "author": {"username": "dev1"},
+            "target_branch": "main",
+            "source_branch": "feat/billing",
+            "head_pipeline": {"status": "failed", "web_url": "https://gitlab.corp.internal/p/1"},
+        }
+        diffs_page1 = [
+            {
+                "old_path": ".gitlab-ci.yml",
+                "new_path": ".gitlab-ci.yml",
+                "new_file": False,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "@@ -1 +1,2 @@\n stages:\n+  - billing\n",
+            },
+            {
+                "old_path": "src/billing.py",
+                "new_path": "src/billing.py",
+                "new_file": True,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "@@ -0,0 +1,2 @@\n+def charge(amount):\n+    return amount\n",
+            },
+        ]
+        diffs_page2 = [
+            {
+                "old_path": "package-lock.json",
+                "new_path": "package-lock.json",
+                "new_file": False,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "@@ -1 +1 @@\n-{}\n+{\"lock\": true}\n",
+            }
+        ]
+        commits = [{"id": "abc1234", "title": "feat: add billing", "message": "feat: add billing\n"}]
+        notes = [
+            {"body": "assigned to @dev1", "author": {"username": "dev1"}, "system": True},
+            {"body": "Please double-check idempotency.", "author": {"username": "rev1"}, "system": False},
+        ]
+        before_skill_files = set(SKILL_ROOT.rglob("*")) if SKILL_ROOT.exists() else set()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "glab-out"
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(mr_meta), stderr=""),
+                    subprocess.CompletedProcess(
+                        ["glab"], 0, stdout=json.dumps(diffs_page1) + json.dumps(diffs_page2), stderr=""
+                    ),
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(commits), stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(notes), stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                result = self.mod.run_triage(
+                    "https://gitlab.corp.internal/acme/platform/web/-/merge_requests/17",
+                    output_dir=out_dir,
+                    local_repo=Path(tmp),
+                )
+                first_call_cmd = m_run.call_args_list[0][0][0]
+                self.assertIn("--hostname", first_call_cmd)
+                self.assertIn("gitlab.corp.internal", first_call_cmd)
+                self.assertTrue(
+                    any("acme%2Fplatform%2Fweb" in arg for arg in first_call_cmd),
+                    f"Expected URL-encoded project path in {first_call_cmd}",
+                )
+
+            triage_data = json.loads(Path(result["triage_json"]).read_text())
+            summary_text = Path(result["triage_summary"]).read_text()
+            critical_diff = (Path(result["diffs_dir"]) / "critical.diff").read_text()
+
+            self.assertEqual(triage_data["pr"]["platform"], "gitlab")
+            self.assertEqual(triage_data["pr"]["host"], "gitlab.corp.internal")
+            self.assertEqual(triage_data["pr"]["number"], 17)
+            self.assertEqual(len(triage_data["pr"]["comments"]), 1)
+            self.assertEqual(triage_data["pr"]["comments"][0]["body"], "Please double-check idempotency.")
+            for sig in ("empty_pr_description", "failing_ci_checks", "no_tests_changed"):
+                self.assertIn(sig, triage_data["signals"])
+            self.assertIn("MR Triage Summary: !17", summary_text)
+            self.assertIn(".gitlab-ci.yml", critical_diff)
+            after_skill_files = set(SKILL_ROOT.rglob("*")) if SKILL_ROOT.exists() else set()
+            self.assertEqual(before_skill_files, after_skill_files)
+
+    def test_run_triage_missing_or_unauth_glab_raises_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=FileNotFoundError("glab")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.mod.run_triage(
+                        "https://gitlab.com/acme/web/-/merge_requests/42",
+                        output_dir=Path(tmp) / "g1",
+                    )
+                self.assertIn("glab", str(ctx.exception).lower())
+                self.assertIn("glab auth login", str(ctx.exception))
+
+            with mock.patch.object(
+                self.mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["glab"], 1, stdout="", stderr="ERROR: no token found"
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.mod.run_triage(
+                        "https://gitlab.corp.internal/acme/web/-/merge_requests/42",
+                        output_dir=Path(tmp) / "g2",
+                    )
+                self.assertIn("no token found", str(ctx.exception))
+                self.assertIn("--hostname gitlab.corp.internal", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

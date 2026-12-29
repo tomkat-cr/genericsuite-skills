@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Pre-process and triage a GitHub Pull Request for large-pr-code-review.
+"""Pre-process and triage a GitHub Pull Request or GitLab Merge Request for large-pr-code-review.
 
-Fetches PR metadata and unified diff via `gh`, filters generated/lockfile noise,
-buckets changed files by review priority (`critical`, `core`, `tests`, `docs`,
-`noise`), detects risk signals and local git repository availability, and writes
-compact triage artifacts strictly OUTSIDE the skill directory.
+Fetches PR/MR metadata and unified diff via `gh` (GitHub) or `glab` (GitLab),
+filters generated/lockfile noise, buckets changed files by review priority
+(`critical`, `core`, `tests`, `docs`, `noise`), detects risk signals and local
+git repository availability, and writes compact triage artifacts strictly
+OUTSIDE the skill directory.
 
 Python 3.8+ standard library only.
 """
@@ -19,6 +20,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 
@@ -290,12 +292,15 @@ def _extract_diff_path(header_line: str, chunk_lines: list[str]) -> str:
     return "unknown"
 
 
-def split_and_cap_diff(raw_diff: str, max_lines_per_file: int = 400) -> dict[str, str]:
+def split_and_cap_diff(
+    raw_diff: str, max_lines_per_file: int = 400, platform: str = "github"
+) -> dict[str, str]:
     """Split a unified diff into critical/core/tests buckets, skipping noise and capping huge files."""
     bucket_chunks: dict[str, list[str]] = {"critical": [], "core": [], "tests": []}
     if not raw_diff.strip():
         return {k: "" for k in bucket_chunks}
 
+    inspect_cmd = "glab mr diff" if platform == "gitlab" else "gh pr diff"
     chunks: list[list[str]] = []
     current: list[str] = []
     for line in raw_diff.splitlines():
@@ -319,7 +324,7 @@ def split_and_cap_diff(raw_diff: str, max_lines_per_file: int = 400) -> dict[str
             kept = chunk[:max_lines_per_file]
             kept.append(
                 f"# [TRUNCATED: showing first {max_lines_per_file} of {len(chunk)} lines "
-                f"for {file_path} — inspect full file via `gh pr diff` or local repo]"
+                f"for {file_path} — inspect full file via `{inspect_cmd}` or local repo]"
             )
             bucket_chunks[bucket].append("\n".join(kept))
         else:
@@ -458,6 +463,184 @@ def _run_gh(args: list[str]) -> str:
     return proc.stdout
 
 
+def _parse_json_stream(raw: str) -> list[Any]:
+    """Decode a single JSON array or concatenated `--paginate` JSON arrays into one list."""
+    text = raw.strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    idx = 0
+    items: list[Any] = []
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, end = decoder.raw_decode(text, idx)
+        if isinstance(obj, list):
+            items.extend(obj)
+        else:
+            items.append(obj)
+        idx = end
+    return items
+
+
+def _run_glab(args: list[str], host: str = "gitlab.com") -> str:
+    auth_hint = (
+        f"`glab auth login --hostname {host}`" if host != "gitlab.com" else "`glab auth login`"
+    )
+    try:
+        proc = subprocess.run(
+            ["glab", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "GitLab CLI (`glab`) is not installed or not on PATH. "
+            f"Install `glab` and authenticate with {auth_hint}."
+        ) from exc
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(
+            f"`glab {' '.join(args[:2])}` failed: {err} "
+            f"(ensure you are authenticated with {auth_hint})"
+        )
+    return proc.stdout
+
+
+def _build_gitlab_unified_diff(
+    diff_entries: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], int, int]:
+    """Reconstruct standard unified diff text and per-file line counts from GitLab `/diffs`."""
+    chunks: list[str] = []
+    files: list[dict[str, Any]] = []
+    total_add = 0
+    total_del = 0
+
+    for entry in diff_entries:
+        old_path = entry.get("old_path") or entry.get("new_path") or "unknown"
+        new_path = entry.get("new_path") or old_path
+        new_file = bool(entry.get("new_file"))
+        deleted_file = bool(entry.get("deleted_file"))
+        renamed_file = bool(entry.get("renamed_file"))
+        body = (entry.get("diff") or "").rstrip("\n")
+
+        add_count = 0
+        del_count = 0
+        for line in body.splitlines():
+            if line.startswith("+") and not line.startswith("+++ "):
+                add_count += 1
+            elif line.startswith("-") and not line.startswith("--- "):
+                del_count += 1
+
+        total_add += add_count
+        total_del += del_count
+        files.append(
+            {
+                "path": old_path if deleted_file else new_path,
+                "additions": add_count,
+                "deletions": del_count,
+            }
+        )
+
+        header = [f"diff --git a/{old_path} b/{new_path}"]
+        if renamed_file and old_path != new_path:
+            header.append(f"rename from {old_path}")
+            header.append(f"rename to {new_path}")
+        header.append("--- /dev/null" if new_file else f"--- a/{old_path}")
+        header.append("+++ /dev/null" if deleted_file else f"+++ b/{new_path}")
+        if body:
+            header.append(body)
+        chunks.append("\n".join(header))
+
+    unified = ("\n\n".join(chunks) + "\n") if chunks else ""
+    return unified, files, total_add, total_del
+
+
+def _fetch_github_pr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    canonical_url = parsed["canonical_url"]
+    meta_raw = _run_gh(["pr", "view", canonical_url, "--json", GH_VIEW_FIELDS])
+    pr_meta = json.loads(meta_raw)
+    raw_diff = _run_gh(["pr", "diff", canonical_url])
+    return pr_meta, raw_diff
+
+
+def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    host = parsed["host"]
+    encoded_path = quote(parsed["project_path"], safe="")
+    iid = parsed["number"]
+    base_ep = f"projects/{encoded_path}/merge_requests/{iid}"
+
+    mr_raw = _run_glab(["api", "--hostname", host, base_ep], host=host)
+    mr_meta = json.loads(mr_raw)
+
+    diffs_raw = _run_glab(["api", "--hostname", host, f"{base_ep}/diffs", "--paginate"], host=host)
+    diff_entries = _parse_json_stream(diffs_raw)
+    raw_diff, files, total_add, total_del = _build_gitlab_unified_diff(diff_entries)
+
+    commits_raw = _run_glab(
+        ["api", "--hostname", host, f"{base_ep}/commits", "--paginate"], host=host
+    )
+    raw_commits = _parse_json_stream(commits_raw)
+    commits = [
+        {
+            "oid": c.get("id", ""),
+            "messageHeadline": c.get("title", ""),
+            "messageBody": c.get("message", ""),
+        }
+        for c in raw_commits
+        if isinstance(c, dict)
+    ]
+
+    notes_raw = _run_glab(["api", "--hostname", host, f"{base_ep}/notes", "--paginate"], host=host)
+    raw_notes = _parse_json_stream(notes_raw)
+    comments = [
+        {
+            "author": {"login": (n.get("author") or {}).get("username", "")},
+            "body": n.get("body", ""),
+            "createdAt": n.get("created_at", ""),
+        }
+        for n in raw_notes
+        if isinstance(n, dict) and not n.get("system")
+    ]
+
+    status_checks: list[dict[str, Any]] = []
+    head_pipeline = mr_meta.get("head_pipeline") or mr_meta.get("pipeline")
+    if isinstance(head_pipeline, dict):
+        p_status = (head_pipeline.get("status") or "").lower()
+        conclusion = "FAILURE" if p_status in {"failed", "canceled"} else p_status.upper()
+        status_checks.append(
+            {
+                "name": "gitlab-pipeline",
+                "status": p_status.upper(),
+                "conclusion": conclusion,
+                "url": head_pipeline.get("web_url", ""),
+            }
+        )
+
+    normalized_meta = {
+        "number": mr_meta.get("iid", iid),
+        "title": mr_meta.get("title", ""),
+        "body": mr_meta.get("description") or "",
+        "author": {"login": (mr_meta.get("author") or {}).get("username", "")},
+        "baseRefName": mr_meta.get("target_branch", ""),
+        "headRefName": mr_meta.get("source_branch", ""),
+        "additions": total_add,
+        "deletions": total_del,
+        "changedFiles": len(files),
+        "commits": commits,
+        "files": files,
+        "comments": comments,
+        "reviews": [],
+        "statusCheckRollup": status_checks,
+    }
+    return normalized_meta, raw_diff
+
+
 def render_triage_summary(triage: dict[str, Any]) -> str:
     """Render a compact Markdown orientation map for the reviewing agent."""
     pr = triage["pr"]
@@ -466,8 +649,12 @@ def render_triage_summary(triage: dict[str, Any]) -> str:
     signals = triage["signals"]
     buckets = triage["buckets"]
 
+    is_gitlab = pr.get("platform") == "gitlab"
+    heading_label = "MR Triage Summary" if is_gitlab else "PR Triage Summary"
+    ref_prefix = "!" if is_gitlab else "#"
+
     lines = [
-        f"# PR Triage Summary: #{pr['number']} — {pr['title']}",
+        f"# {heading_label}: {ref_prefix}{pr['number']} — {pr['title']}",
         "",
         f"- **URL:** {pr['url']}",
         f"- **Branch:** `{pr['headRefName']}` -> `{pr['baseRefName']}`",
@@ -510,21 +697,29 @@ def run_triage(
     max_lines: int = 400,
     skill_root: Path = SKILL_ROOT,
 ) -> dict[str, str]:
-    """Fetch, classify, and materialize PR triage artifacts outside the skill directory."""
-    owner, repo, number = parse_pr_url(pr_url)
-    canonical_url = f"https://github.com/{owner}/{repo}/pull/{number}"
+    """Fetch, classify, and materialize PR/MR triage artifacts outside the skill directory."""
+    parsed = parse_review_url(pr_url)
+    platform = parsed["platform"]
+    host = parsed["host"]
+    project_path = parsed["project_path"]
+    owner = parsed["owner"]
+    repo = parsed["repo"]
+    number = parsed["number"]
+    canonical_url = parsed["canonical_url"]
 
     if output_dir is None:
+        safe_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", project_path).strip("-")
         resolved_out = Path(
-            tempfile.mkdtemp(prefix=f"large-pr-review-{owner}-{repo}-{number}-")
+            tempfile.mkdtemp(prefix=f"large-pr-review-{safe_slug}-{number}-")
         ).resolve()
     else:
         resolved_out = validate_output_dir(output_dir, skill_root=skill_root)
         resolved_out.mkdir(parents=True, exist_ok=True)
 
-    meta_raw = _run_gh(["pr", "view", canonical_url, "--json", GH_VIEW_FIELDS])
-    pr_meta = json.loads(meta_raw)
-    raw_diff = _run_gh(["pr", "diff", canonical_url])
+    if platform == "gitlab":
+        pr_meta, raw_diff = _fetch_gitlab_mr(parsed)
+    else:
+        pr_meta, raw_diff = _fetch_github_pr(parsed)
 
     buckets: dict[str, list[dict[str, Any]]] = {
         "critical": [],
@@ -545,11 +740,16 @@ def run_triage(
 
     signals = detect_signals(pr_meta, buckets)
     search_path = local_repo if local_repo is not None else Path.cwd()
-    local_info = detect_local_repo(owner, repo, search_path)
+    local_info = detect_local_repo(
+        owner, repo, search_path, host=host, project_path=project_path
+    )
 
     triage_payload = {
         "pr": {
+            "platform": platform,
+            "host": host,
             "url": canonical_url,
+            "project_path": project_path,
             "owner": owner,
             "repo": repo,
             "number": pr_meta.get("number", number),
@@ -574,7 +774,7 @@ def run_triage(
 
     diffs_dir = resolved_out / "diffs"
     diffs_dir.mkdir(parents=True, exist_ok=True)
-    split_diffs = split_and_cap_diff(raw_diff, max_lines_per_file=max_lines)
+    split_diffs = split_and_cap_diff(raw_diff, max_lines_per_file=max_lines, platform=platform)
     for bucket_name, content in split_diffs.items():
         (diffs_dir / f"{bucket_name}.diff").write_text(content, encoding="utf-8")
 
@@ -593,9 +793,12 @@ def run_triage(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Triage a GitHub Pull Request into risk buckets outside the skill directory."
+        description=(
+            "Triage a GitHub Pull Request or GitLab Merge Request into risk buckets "
+            "outside the skill directory."
+        )
     )
-    parser.add_argument("pr_url", help="GitHub pull request URL")
+    parser.add_argument("pr_url", help="GitHub pull request URL or GitLab merge request URL")
     parser.add_argument(
         "--output-dir",
         type=Path,
