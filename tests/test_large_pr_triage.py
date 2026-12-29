@@ -47,6 +47,72 @@ class TestTriagePR(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.mod.parse_pr_url("https://github.com/acme/web/issues/42")
 
+    def test_parse_review_url_github_and_gitlab_variants(self):
+        gh = self.mod.parse_review_url("https://github.com/acme/web/pull/42/files?w=1")
+        self.assertEqual(
+            gh,
+            {
+                "platform": "github",
+                "host": "github.com",
+                "project_path": "acme/web",
+                "owner": "acme",
+                "repo": "web",
+                "number": 42,
+                "canonical_url": "https://github.com/acme/web/pull/42",
+            },
+        )
+
+        gl = self.mod.parse_review_url("https://gitlab.com/acme/web/-/merge_requests/42")
+        self.assertEqual(
+            gl,
+            {
+                "platform": "gitlab",
+                "host": "gitlab.com",
+                "project_path": "acme/web",
+                "owner": "acme",
+                "repo": "web",
+                "number": 42,
+                "canonical_url": "https://gitlab.com/acme/web/-/merge_requests/42",
+            },
+        )
+
+        gl_sub = self.mod.parse_review_url(
+            "https://gitlab.com/acme/platform/subteam/web/-/merge_requests/99/diffs#note_1"
+        )
+        self.assertEqual(gl_sub["platform"], "gitlab")
+        self.assertEqual(gl_sub["host"], "gitlab.com")
+        self.assertEqual(gl_sub["project_path"], "acme/platform/subteam/web")
+        self.assertEqual(gl_sub["owner"], "acme/platform/subteam")
+        self.assertEqual(gl_sub["repo"], "web")
+        self.assertEqual(gl_sub["number"], 99)
+        self.assertEqual(
+            gl_sub["canonical_url"],
+            "https://gitlab.com/acme/platform/subteam/web/-/merge_requests/99",
+        )
+
+        gl_self = self.mod.parse_review_url(
+            "https://gitlab.corp.internal/platform/api/-/merge_requests/12?tab=commits"
+        )
+        self.assertEqual(gl_self["platform"], "gitlab")
+        self.assertEqual(gl_self["host"], "gitlab.corp.internal")
+        self.assertEqual(gl_self["project_path"], "platform/api")
+        self.assertEqual(gl_self["owner"], "platform")
+        self.assertEqual(gl_self["repo"], "api")
+        self.assertEqual(gl_self["number"], 12)
+        self.assertEqual(
+            gl_self["canonical_url"],
+            "https://gitlab.corp.internal/platform/api/-/merge_requests/12",
+        )
+
+        for bad in (
+            "https://github.com/acme/web/issues/42",
+            "https://gitlab.com/acme/web/-/issues/42",
+            "https://bitbucket.org/acme/web/pull-requests/1",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.mod.parse_review_url(bad)
+
     def test_validate_output_dir_rejects_skill_root_and_children_and_symlinks(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -91,6 +157,9 @@ class TestTriagePR(unittest.TestCase):
             "backend/pyproject.toml": "critical",
             "src/auth/middleware.ts": "critical",
             ".github/workflows/ci.yml": "critical",
+            ".gitlab-ci.yml": "critical",
+            ".gitlab-ci.yaml": "critical",
+            ".gitlab/ci/deploy.yml": "critical",
             "Dockerfile": "critical",
             "tests/test_orders.py": "tests",
             "src/orders.spec.ts": "tests",
@@ -201,6 +270,90 @@ class TestTriagePR(unittest.TestCase):
                     ["git"], 0, stdout="origin\thttps://github.com/other/repo.git (fetch)\n", stderr=""
                 )
                 res = self.mod.detect_local_repo("acme", "web", tmp_path)
+                self.assertFalse(res["matched"])
+
+    def test_detect_local_repo_matches_gitlab_subgroups_and_self_hosted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # GitLab SSH nested subgroup
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(
+                        ["git"],
+                        0,
+                        stdout="origin\tgit@gitlab.com:acme/platform/subteam/web.git (fetch)\n",
+                        stderr="",
+                    ),
+                    subprocess.CompletedProcess(["git"], 0, stdout="feat/mr\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                ]
+                res = self.mod.detect_local_repo(
+                    "acme/platform/subteam",
+                    "web",
+                    tmp_path,
+                    host="gitlab.com",
+                    project_path="acme/platform/subteam/web",
+                )
+                self.assertTrue(res["matched"])
+                self.assertEqual(res["current_branch"], "feat/mr")
+
+            # GitLab HTTPS nested subgroup
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(
+                        ["git"],
+                        0,
+                        stdout="origin\thttps://gitlab.com/acme/platform/subteam/web.git (fetch)\n",
+                        stderr="",
+                    ),
+                    subprocess.CompletedProcess(["git"], 0, stdout="main\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                ]
+                res = self.mod.detect_local_repo(
+                    "acme/platform/subteam",
+                    "web",
+                    tmp_path,
+                    host="gitlab.com",
+                    project_path="acme/platform/subteam/web",
+                )
+                self.assertTrue(res["matched"])
+
+            # Self-hosted GitLab SSH with custom port
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(
+                        ["git"],
+                        0,
+                        stdout="origin\tssh://git@gitlab.corp.internal:2222/platform/api.git (fetch)\n",
+                        stderr="",
+                    ),
+                    subprocess.CompletedProcess(["git"], 0, stdout="feat/api\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                ]
+                res = self.mod.detect_local_repo(
+                    "platform",
+                    "api",
+                    tmp_path,
+                    host="gitlab.corp.internal",
+                    project_path="platform/api",
+                )
+                self.assertTrue(res["matched"])
+
+            # Wrong host rejected even with identical project_path
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.return_value = subprocess.CompletedProcess(
+                    ["git"],
+                    0,
+                    stdout="origin\thttps://github.com/platform/api.git (fetch)\n",
+                    stderr="",
+                )
+                res = self.mod.detect_local_repo(
+                    "platform",
+                    "api",
+                    tmp_path,
+                    host="gitlab.corp.internal",
+                    project_path="platform/api",
+                )
                 self.assertFalse(res["matched"])
 
     def test_run_triage_end_to_end_mocked_gh(self):

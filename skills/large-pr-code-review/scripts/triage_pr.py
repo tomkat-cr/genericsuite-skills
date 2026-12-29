@@ -26,6 +26,10 @@ PR_URL_RE = re.compile(
     r"^https?://github\.com/(?P<owner>[^/\s]+)/(?P<repo>[^/\s]+)/pull/(?P<number>\d+)(?:/.*|\?.*|#.*)?$"
 )
 
+GITLAB_MR_URL_RE = re.compile(
+    r"^https?://(?P<host>[^/\s]+)/(?P<project_path>.+?)/-/merge_requests/(?P<number>\d+)(?:/.*|\?.*|#.*)?$"
+)
+
 GH_VIEW_FIELDS = ",".join(
     [
         "number",
@@ -118,6 +122,8 @@ CRITICAL_DIR_MARKERS = (
     "prisma/",
     "/prisma/",
     ".github/workflows/",
+    ".gitlab/",
+    "/.gitlab/",
     "terraform/",
     "/terraform/",
     "k8s/",
@@ -142,15 +148,61 @@ MIGRATION_PATH_RE = re.compile(
 )
 
 
+def parse_review_url(url: str) -> dict[str, Any]:
+    """Parse a GitHub PR URL or GitLab MR URL into normalized platform metadata."""
+    cleaned = url.strip()
+    gh_match = PR_URL_RE.match(cleaned)
+    if gh_match:
+        owner = gh_match.group("owner")
+        repo = gh_match.group("repo")
+        number = int(gh_match.group("number"))
+        project_path = f"{owner}/{repo}"
+        return {
+            "platform": "github",
+            "host": "github.com",
+            "project_path": project_path,
+            "owner": owner,
+            "repo": repo,
+            "number": number,
+            "canonical_url": f"https://github.com/{project_path}/pull/{number}",
+        }
+
+    gl_match = GITLAB_MR_URL_RE.match(cleaned)
+    if gl_match:
+        host = gl_match.group("host").lower()
+        project_path = gl_match.group("project_path").strip("/")
+        if "/" not in project_path:
+            raise ValueError(
+                f"Unsupported MR URL: {url!r}. GitLab project path must include group/repo."
+            )
+        owner, repo = project_path.rsplit("/", 1)
+        number = int(gl_match.group("number"))
+        return {
+            "platform": "gitlab",
+            "host": host,
+            "project_path": project_path,
+            "owner": owner,
+            "repo": repo,
+            "number": number,
+            "canonical_url": f"https://{host}/{project_path}/-/merge_requests/{number}",
+        }
+
+    raise ValueError(
+        f"Unsupported PR/MR URL: {url!r}. Expected a GitHub pull request URL "
+        "(https://github.com/<owner>/<repo>/pull/<number>) or a GitLab merge request URL "
+        "(https://<host>/<group>/<repo>/-/merge_requests/<iid>)."
+    )
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int]:
     """Parse a GitHub PR URL into (owner, repo, pr_number)."""
-    match = PR_URL_RE.match(url.strip())
-    if not match:
+    parsed = parse_review_url(url)
+    if parsed["platform"] != "github":
         raise ValueError(
             f"Unsupported PR URL: {url!r}. Expected a GitHub pull request URL like "
             "https://github.com/<owner>/<repo>/pull/<number>."
         )
-    return match.group("owner"), match.group("repo"), int(match.group("number"))
+    return parsed["owner"], parsed["repo"], parsed["number"]
 
 
 def validate_output_dir(output_dir: Path, skill_root: Path = SKILL_ROOT) -> Path:
@@ -184,7 +236,13 @@ def classify_file(path: str) -> str:
         name in DEP_MANIFEST_NAMES
         or name.startswith("requirements")
         and name.endswith(".txt")
-        or name in {"dockerfile", "docker-compose.yml", "docker-compose.yaml"}
+        or name in {
+            "dockerfile",
+            "docker-compose.yml",
+            "docker-compose.yaml",
+            ".gitlab-ci.yml",
+            ".gitlab-ci.yaml",
+        }
         or name.startswith(".env")
         or lower.endswith(".sql")
         or any(marker in lower for marker in CRITICAL_DIR_MARKERS)
@@ -309,21 +367,36 @@ def detect_signals(
     return signals
 
 
-def _remote_matches(remote_output: str, owner: str, repo: str) -> bool:
-    target = f"{owner}/{repo}".lower()
+def _remote_matches(
+    remote_output: str,
+    owner: str,
+    repo: str,
+    host: str = "github.com",
+    project_path: str | None = None,
+) -> bool:
+    target = (project_path or f"{owner}/{repo}").strip("/").lower()
+    host_l = host.lower()
+    ssh_port_re = re.compile(rf"^ssh://[^@]+@{re.escape(host_l)}(?::\d+)?/{re.escape(target)}$")
+    http_re = re.compile(rf"^https?://(?:[^@/]+@)?{re.escape(host_l)}(?::\d+)?/{re.escape(target)}$")
+    scp_re = re.compile(rf"^(?:[^@]+@)?{re.escape(host_l)}:{re.escape(target)}$")
     for line in remote_output.splitlines():
         parts = line.split()
         if len(parts) < 2:
             continue
-        url = parts[1].strip().lower()
-        url = re.sub(r"\.git$", "", url)
-        if url.endswith(f"github.com/{target}") or url.endswith(f"github.com:{target}"):
+        url = re.sub(r"\.git$", "", parts[1].strip().lower())
+        if http_re.match(url) or scp_re.match(url) or ssh_port_re.match(url):
             return True
     return False
 
 
-def detect_local_repo(owner: str, repo: str, search_path: Path) -> dict[str, Any]:
-    """Check whether search_path is a local git clone matching github.com/owner/repo."""
+def detect_local_repo(
+    owner: str,
+    repo: str,
+    search_path: Path,
+    host: str = "github.com",
+    project_path: str | None = None,
+) -> dict[str, Any]:
+    """Check whether search_path is a local git clone matching <host>/<project_path>."""
     result: dict[str, Any] = {
         "matched": False,
         "path": str(search_path.resolve()),
@@ -340,7 +413,9 @@ def detect_local_repo(owner: str, repo: str, search_path: Path) -> dict[str, Any
     except FileNotFoundError:
         return result
 
-    if remotes.returncode != 0 or not _remote_matches(remotes.stdout, owner, repo):
+    if remotes.returncode != 0 or not _remote_matches(
+        remotes.stdout, owner, repo, host=host, project_path=project_path
+    ):
         return result
 
     branch_proc = subprocess.run(
