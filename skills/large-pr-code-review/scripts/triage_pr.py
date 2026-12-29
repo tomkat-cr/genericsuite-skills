@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -372,6 +373,14 @@ def detect_signals(
     return signals
 
 
+def _strip_port(host: str) -> str:
+    """Return bare hostname without optional :port suffix."""
+    host_l = host.lower()
+    if ":" in host_l and not host_l.endswith("]"):
+        return host_l.rsplit(":", 1)[0]
+    return host_l
+
+
 def _remote_matches(
     remote_output: str,
     owner: str,
@@ -380,10 +389,10 @@ def _remote_matches(
     project_path: str | None = None,
 ) -> bool:
     target = (project_path or f"{owner}/{repo}").strip("/").lower()
-    host_l = host.lower()
-    ssh_port_re = re.compile(rf"^ssh://[^@]+@{re.escape(host_l)}(?::\d+)?/{re.escape(target)}$")
-    http_re = re.compile(rf"^https?://(?:[^@/]+@)?{re.escape(host_l)}(?::\d+)?/{re.escape(target)}$")
-    scp_re = re.compile(rf"^(?:[^@]+@)?{re.escape(host_l)}:{re.escape(target)}$")
+    bare_host = _strip_port(host)
+    ssh_port_re = re.compile(rf"^ssh://[^@]+@{re.escape(bare_host)}(?::\d+)?/{re.escape(target)}$")
+    http_re = re.compile(rf"^https?://(?:[^@/]+@)?{re.escape(bare_host)}(?::\d+)?/{re.escape(target)}$")
+    scp_re = re.compile(rf"^(?:[^@]+@)?{re.escape(bare_host)}:{re.escape(target)}$")
     for line in remote_output.splitlines():
         parts = line.split()
         if len(parts) < 2:
@@ -487,15 +496,22 @@ def _parse_json_stream(raw: str) -> list[Any]:
 
 
 def _run_glab(args: list[str], host: str = "gitlab.com") -> str:
-    auth_hint = (
-        f"`glab auth login --hostname {host}`" if host != "gitlab.com" else "`glab auth login`"
-    )
+    has_port = _strip_port(host) != host.lower()
+    if has_port:
+        auth_hint = f"`GITLAB_HOST={host} glab auth login`"
+        run_env: dict[str, str] | None = {**os.environ, "GITLAB_HOST": host}
+    else:
+        auth_hint = (
+            f"`glab auth login --hostname {host}`" if host != "gitlab.com" else "`glab auth login`"
+        )
+        run_env = None
     try:
         proc = subprocess.run(
             ["glab", *args],
             capture_output=True,
             text=True,
             check=False,
+            env=run_env,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(
@@ -555,6 +571,16 @@ def _build_gitlab_unified_diff(
         header.append("+++ /dev/null" if deleted_file else f"+++ b/{new_path}")
         if body:
             header.append(body)
+        elif entry.get("too_large") or entry.get("collapsed"):
+            header.append(
+                f"# [GITLAB DIFF OMITTED: too_large={bool(entry.get('too_large'))}, "
+                f"collapsed={bool(entry.get('collapsed'))} — inspect via `glab mr diff` or local repo]"
+            )
+        else:
+            header.append(
+                "# [EMPTY OR BINARY DIFF: no text patch returned by GitLab — "
+                "inspect via `glab mr diff` or local repo]"
+            )
         chunks.append("\n".join(header))
 
     unified = ("\n\n".join(chunks) + "\n") if chunks else ""
@@ -571,20 +597,20 @@ def _fetch_github_pr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
 
 def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
     host = parsed["host"]
+    has_port = _strip_port(host) != host.lower()
+    api_prefix = ["api"] if has_port else ["api", "--hostname", host]
     encoded_path = quote(parsed["project_path"], safe="")
     iid = parsed["number"]
     base_ep = f"projects/{encoded_path}/merge_requests/{iid}"
 
-    mr_raw = _run_glab(["api", "--hostname", host, base_ep], host=host)
+    mr_raw = _run_glab([*api_prefix, base_ep], host=host)
     mr_meta = json.loads(mr_raw)
 
-    diffs_raw = _run_glab(["api", "--hostname", host, f"{base_ep}/diffs", "--paginate"], host=host)
+    diffs_raw = _run_glab([*api_prefix, f"{base_ep}/diffs", "--paginate"], host=host)
     diff_entries = _parse_json_stream(diffs_raw)
     raw_diff, files, total_add, total_del = _build_gitlab_unified_diff(diff_entries)
 
-    commits_raw = _run_glab(
-        ["api", "--hostname", host, f"{base_ep}/commits", "--paginate"], host=host
-    )
+    commits_raw = _run_glab([*api_prefix, f"{base_ep}/commits", "--paginate"], host=host)
     raw_commits = _parse_json_stream(commits_raw)
     commits = [
         {
@@ -596,7 +622,7 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
         if isinstance(c, dict)
     ]
 
-    notes_raw = _run_glab(["api", "--hostname", host, f"{base_ep}/notes", "--paginate"], host=host)
+    notes_raw = _run_glab([*api_prefix, f"{base_ep}/notes", "--paginate"], host=host)
     raw_notes = _parse_json_stream(notes_raw)
     comments = [
         {

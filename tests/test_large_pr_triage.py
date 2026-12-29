@@ -548,22 +548,147 @@ class TestTriagePR(unittest.TestCase):
                     any("acme%2Fplatform%2Fweb" in arg for arg in first_call_cmd),
                     f"Expected URL-encoded project path in {first_call_cmd}",
                 )
+                for idx in range(4):
+                    call_cmd = m_run.call_args_list[idx][0][0]
+                    self.assertIn("--hostname", call_cmd)
+                    self.assertIn("gitlab.corp.internal", call_cmd)
+                    self.assertTrue(
+                        any("acme%2Fplatform%2Fweb" in arg for arg in call_cmd),
+                        f"Expected URL-encoded project path in call {idx}: {call_cmd}",
+                    )
 
             triage_data = json.loads(Path(result["triage_json"]).read_text())
             summary_text = Path(result["triage_summary"]).read_text()
             critical_diff = (Path(result["diffs_dir"]) / "critical.diff").read_text()
+            core_diff = (Path(result["diffs_dir"]) / "core.diff").read_text()
 
             self.assertEqual(triage_data["pr"]["platform"], "gitlab")
             self.assertEqual(triage_data["pr"]["host"], "gitlab.corp.internal")
             self.assertEqual(triage_data["pr"]["number"], 17)
             self.assertEqual(len(triage_data["pr"]["comments"]), 1)
             self.assertEqual(triage_data["pr"]["comments"][0]["body"], "Please double-check idempotency.")
+            self.assertEqual(
+                triage_data["counts"],
+                {"critical": 1, "core": 1, "tests": 0, "docs": 0, "noise": 1},
+            )
             for sig in ("empty_pr_description", "failing_ci_checks", "no_tests_changed"):
                 self.assertIn(sig, triage_data["signals"])
             self.assertIn("MR Triage Summary: !17", summary_text)
             self.assertIn(".gitlab-ci.yml", critical_diff)
+            self.assertIn("src/billing.py", core_diff)
+            self.assertNotIn("package-lock.json", core_diff)
             after_skill_files = set(SKILL_ROOT.rglob("*")) if SKILL_ROOT.exists() else set()
             self.assertEqual(before_skill_files, after_skill_files)
+
+    def test_build_gitlab_unified_diff_marks_omitted_and_binary_diffs(self):
+        entries = [
+            {
+                "old_path": "migrations/009_huge.sql",
+                "new_path": "migrations/009_huge.sql",
+                "new_file": True,
+                "renamed_file": False,
+                "deleted_file": False,
+                "too_large": True,
+                "collapsed": False,
+                "diff": "",
+            },
+            {
+                "old_path": "src/big_service.py",
+                "new_path": "src/big_service.py",
+                "new_file": False,
+                "renamed_file": False,
+                "deleted_file": False,
+                "too_large": False,
+                "collapsed": True,
+                "diff": "",
+            },
+            {
+                "old_path": "src/model.wasm",
+                "new_path": "src/model.wasm",
+                "new_file": True,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "",
+            },
+            {
+                "old_path": "assets/logo.png",
+                "new_path": "assets/logo.png",
+                "new_file": True,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "",
+            },
+        ]
+        unified, files, additions, deletions = self.mod._build_gitlab_unified_diff(entries)
+        self.assertEqual(len(files), 4)
+        self.assertEqual(additions, 0)
+        self.assertEqual(deletions, 0)
+        buckets = self.mod.split_and_cap_diff(unified, max_lines_per_file=400, platform="gitlab")
+        self.assertIn("GITLAB DIFF OMITTED", buckets["critical"])
+        self.assertIn("too_large=True", buckets["critical"])
+        self.assertIn("GITLAB DIFF OMITTED", buckets["core"])
+        self.assertIn("collapsed=True", buckets["core"])
+        self.assertIn("EMPTY OR BINARY DIFF", buckets["core"])
+        self.assertNotIn("logo.png", buckets["core"])
+        self.assertNotIn("logo.png", buckets["critical"])
+
+    def test_gitlab_custom_http_port_uses_env_and_matches_ssh_remote_and_canceled_pipeline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # SSH remote matches bare hostname when MR URL has custom HTTPS port
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(
+                        ["git"],
+                        0,
+                        stdout="origin\tssh://git@gitlab.corp.internal:2222/platform/api.git (fetch)\n",
+                        stderr="",
+                    ),
+                    subprocess.CompletedProcess(["git"], 0, stdout="feat/port\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                ]
+                res = self.mod.detect_local_repo(
+                    "platform",
+                    "api",
+                    tmp_path,
+                    host="gitlab.corp.internal:8443",
+                    project_path="platform/api",
+                )
+                self.assertTrue(res["matched"])
+
+            # glab api uses GITLAB_HOST env var (not --hostname host:port) and detects canceled pipeline
+            mr_meta = {
+                "iid": 12,
+                "title": "Port test",
+                "description": "Detailed description of the change.",
+                "author": {"username": "dev1"},
+                "target_branch": "main",
+                "source_branch": "feat/port",
+                "head_pipeline": {"status": "canceled", "web_url": "https://gitlab.corp.internal:8443/p/2"},
+            }
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(mr_meta), stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                result = self.mod.run_triage(
+                    "https://gitlab.corp.internal:8443/platform/api/-/merge_requests/12",
+                    output_dir=tmp_path / "port-out",
+                    local_repo=tmp_path,
+                )
+                for idx in range(4):
+                    call_args, call_kwargs = m_run.call_args_list[idx]
+                    self.assertNotIn("--hostname", call_args[0])
+                    self.assertEqual(
+                        (call_kwargs.get("env") or {}).get("GITLAB_HOST"),
+                        "gitlab.corp.internal:8443",
+                    )
+
+            triage_data = json.loads(Path(result["triage_json"]).read_text())
+            self.assertIn("failing_ci_checks", triage_data["signals"])
 
     def test_run_triage_missing_or_unauth_glab_raises_clear_error(self):
         with tempfile.TemporaryDirectory() as tmp:
