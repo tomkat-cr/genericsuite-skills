@@ -1,0 +1,283 @@
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILL_ROOT = REPO_ROOT / "skills" / "large-pr-code-review"
+SCRIPT_PATH = SKILL_ROOT / "scripts" / "triage_pr.py"
+
+
+def load_triage_module():
+    if not SCRIPT_PATH.exists():
+        raise ModuleNotFoundError(f"Script not found at {SCRIPT_PATH}")
+    spec = importlib.util.spec_from_file_location("triage_pr", SCRIPT_PATH)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestTriagePR(unittest.TestCase):
+    def setUp(self):
+        self.mod = load_triage_module()
+
+    def test_parse_pr_url_variants(self):
+        self.assertEqual(
+            self.mod.parse_pr_url("https://github.com/acme/web/pull/42"),
+            ("acme", "web", 42),
+        )
+        self.assertEqual(
+            self.mod.parse_pr_url("https://github.com/acme/web/pull/42/files?w=1"),
+            ("acme", "web", 42),
+        )
+        self.assertEqual(
+            self.mod.parse_pr_url("https://github.com/acme/web/pull/42/commits#issuecomment-9"),
+            ("acme", "web", 42),
+        )
+        with self.assertRaises(ValueError):
+            self.mod.parse_pr_url("https://gitlab.com/acme/web/-/merge_requests/42")
+        with self.assertRaises(ValueError):
+            self.mod.parse_pr_url("https://github.com/acme/web/issues/42")
+
+    def test_validate_output_dir_rejects_skill_root_and_children_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_skill_root = tmp_path / "skill-dir"
+            fake_skill_root.mkdir()
+
+            # Reject skill root itself
+            with self.assertRaises(ValueError):
+                self.mod.validate_output_dir(fake_skill_root, fake_skill_root)
+
+            # Reject child inside skill root
+            with self.assertRaises(ValueError):
+                self.mod.validate_output_dir(fake_skill_root / "reports", fake_skill_root)
+
+            # Reject relative path resolving inside skill root
+            with self.assertRaises(ValueError):
+                self.mod.validate_output_dir(
+                    tmp_path / "other" / ".." / "skill-dir" / "out", fake_skill_root
+                )
+
+            # Reject symlink outside skill root pointing inside skill root
+            link_path = tmp_path / "sneaky-link"
+            os.symlink(fake_skill_root, link_path)
+            with self.assertRaises(ValueError):
+                self.mod.validate_output_dir(link_path / "nested", fake_skill_root)
+
+            # Accept external directory
+            valid_out = tmp_path / "external-out"
+            resolved = self.mod.validate_output_dir(valid_out, fake_skill_root)
+            self.assertEqual(resolved, valid_out.resolve())
+
+    def test_classify_file_buckets(self):
+        cases = {
+            "package-lock.json": "noise",
+            "frontend/pnpm-lock.yaml": "noise",
+            "dist/app.min.js": "noise",
+            "src/__snapshots__/App.test.tsx.snap": "noise",
+            "vendor/github.com/pkg/errors/errors.go": "noise",
+            "migrations/001_add_orders.sql": "critical",
+            "prisma/schema.prisma": "critical",
+            "package.json": "critical",
+            "backend/pyproject.toml": "critical",
+            "src/auth/middleware.ts": "critical",
+            ".github/workflows/ci.yml": "critical",
+            "Dockerfile": "critical",
+            "tests/test_orders.py": "tests",
+            "src/orders.spec.ts": "tests",
+            "__mocks__/stripe.ts": "tests",
+            "tests/auth_test.py": "tests",
+            "README.md": "docs",
+            "docs/api.md": "docs",
+            "src/services/checkout.ts": "core",
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(self.mod.classify_file(path), expected)
+
+    def test_split_and_cap_diff_handles_noise_truncation_renames_and_binaries(self):
+        big_core_lines = "\n".join(f"+line {i}" for i in range(450))
+        raw_diff = (
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "--- a/package-lock.json\n"
+            "+++ b/package-lock.json\n"
+            "+noise line\n"
+            "diff --git a/migrations/001.sql b/migrations/001.sql\n"
+            "--- /dev/null\n"
+            "+++ b/migrations/001.sql\n"
+            "+CREATE TABLE orders (id INT);\n"
+            'diff --git "a/src/my service.ts" "b/src/my service.ts"\n'
+            '--- "a/src/my service.ts"\n'
+            '+++ "b/src/my service.ts"\n'
+            f"{big_core_lines}\n"
+            "diff --git a/assets/logo.png b/assets/logo.png\n"
+            "Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+            "diff --git a/src/old_name.py b/src/new_name.py\n"
+            "similarity index 90%\n"
+            "rename from src/old_name.py\n"
+            "rename to src/new_name.py\n"
+            "+def renamed(): pass\n"
+            "diff --git a/tests/test_checkout.py b/tests/test_checkout.py\n"
+            "--- a/tests/test_checkout.py\n"
+            "+++ b/tests/test_checkout.py\n"
+            "+def test_ok(): assert True\n"
+        )
+        buckets = self.mod.split_and_cap_diff(raw_diff, max_lines_per_file=400)
+        self.assertNotIn("package-lock.json", buckets["critical"])
+        self.assertNotIn("package-lock.json", buckets["core"])
+        self.assertNotIn("package-lock.json", buckets["tests"])
+        self.assertIn("CREATE TABLE orders", buckets["critical"])
+        self.assertIn("[TRUNCATED:", buckets["core"])
+        self.assertIn("src/new_name.py", buckets["core"])
+        self.assertIn("test_checkout.py", buckets["tests"])
+
+    def test_detect_signals_identifies_risks_and_empty_tests(self):
+        pr_meta = {
+            "body": "",
+            "statusCheckRollup": [
+                {"name": "ci/test", "conclusion": "FAILURE", "status": "COMPLETED"}
+            ],
+        }
+        bucketed = {
+            "critical": [
+                {"path": "migrations/001_orders.sql", "additions": 30, "deletions": 0},
+                {"path": "package.json", "additions": 2, "deletions": 0},
+                {"path": "src/auth/jwt.ts", "additions": 15, "deletions": 5},
+            ],
+            "core": [{"path": "src/checkout.ts", "additions": 80, "deletions": 10}],
+            "tests": [],
+            "docs": [],
+            "noise": [{"path": "package-lock.json", "additions": 900, "deletions": 100}],
+        }
+        signals = self.mod.detect_signals(pr_meta, bucketed)
+        for expected in [
+            "migrations_present",
+            "dependencies_changed",
+            "auth_or_security_touched",
+            "empty_pr_description",
+            "failing_ci_checks",
+            "no_tests_changed",
+        ]:
+            self.assertIn(expected, signals)
+
+    def test_detect_local_repo_matches_https_and_ssh_remotes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # SSH match
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["git"], 0, stdout="origin\tgit@github.com:acme/web.git (fetch)\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="feature/checkout\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                ]
+                res = self.mod.detect_local_repo("acme", "web", tmp_path)
+                self.assertTrue(res["matched"])
+                self.assertEqual(res["current_branch"], "feature/checkout")
+                self.assertTrue(res["clean_working_tree"])
+
+            # HTTPS match
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["git"], 0, stdout="origin\thttps://github.com/acme/web.git (fetch)\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="main\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout=" M src/app.ts\n", stderr=""),
+                ]
+                res = self.mod.detect_local_repo("acme", "web", tmp_path)
+                self.assertTrue(res["matched"])
+                self.assertFalse(res["clean_working_tree"])
+
+            # Mismatch
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.return_value = subprocess.CompletedProcess(
+                    ["git"], 0, stdout="origin\thttps://github.com/other/repo.git (fetch)\n", stderr=""
+                )
+                res = self.mod.detect_local_repo("acme", "web", tmp_path)
+                self.assertFalse(res["matched"])
+
+    def test_run_triage_end_to_end_mocked_gh(self):
+        pr_meta = {
+            "number": 42,
+            "title": "Add express checkout",
+            "body": "AI generated express checkout.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/checkout",
+            "additions": 120,
+            "deletions": 10,
+            "changedFiles": 3,
+            "commits": [{"messageHeadline": "feat: add checkout"}],
+            "files": [
+                {"path": "migrations/001.sql", "additions": 20, "deletions": 0},
+                {"path": "src/checkout.ts", "additions": 90, "deletions": 10},
+                {"path": "package-lock.json", "additions": 10, "deletions": 0},
+            ],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        raw_diff = (
+            "diff --git a/migrations/001.sql b/migrations/001.sql\n"
+            "+++ b/migrations/001.sql\n"
+            "+CREATE TABLE checkout_sessions (id TEXT);\n"
+            "diff --git a/src/checkout.ts b/src/checkout.ts\n"
+            "+++ b/src/checkout.ts\n"
+            "+export function pay(price: number) { return price; }\n"
+            "diff --git a/package-lock.json b/package-lock.json\n"
+            "+++ b/package-lock.json\n"
+            "+{}\n"
+        )
+        before_skill_files = set(SKILL_ROOT.rglob("*")) if SKILL_ROOT.exists() else set()
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "triage-out"
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(pr_meta), stderr=""),
+                    subprocess.CompletedProcess(["gh"], 0, stdout=raw_diff, stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                result = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/42",
+                    output_dir=out_dir,
+                    local_repo=Path(tmp),
+                )
+            self.assertTrue(Path(result["triage_json"]).exists())
+            self.assertTrue(Path(result["triage_summary"]).exists())
+            self.assertTrue((Path(result["diffs_dir"]) / "critical.diff").exists())
+            self.assertTrue((Path(result["diffs_dir"]) / "core.diff").exists())
+            self.assertTrue((Path(result["diffs_dir"]) / "tests.diff").exists())
+            triage_data = json.loads(Path(result["triage_json"]).read_text())
+            self.assertEqual(triage_data["pr"]["number"], 42)
+            self.assertIn("no_tests_changed", triage_data["signals"])
+            after_skill_files = set(SKILL_ROOT.rglob("*")) if SKILL_ROOT.exists() else set()
+            self.assertEqual(before_skill_files, after_skill_files)
+
+    def test_run_triage_missing_or_unauth_gh_raises_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=FileNotFoundError("gh")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.mod.run_triage("https://github.com/acme/web/pull/42", output_dir=Path(tmp) / "o1")
+                self.assertIn("gh", str(ctx.exception).lower())
+
+            with mock.patch.object(
+                self.mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    ["gh"], 1, stdout="", stderr="To get started with GitHub CLI, please run: gh auth login"
+                ),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.mod.run_triage("https://github.com/acme/web/pull/42", output_dir=Path(tmp) / "o2")
+                self.assertIn("gh auth login", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

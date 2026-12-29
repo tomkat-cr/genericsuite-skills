@@ -1,0 +1,48 @@
+{
+  "skill_name": "large-pr-code-review",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "https://github.com/acme/shop/pull/188",
+      "expected_output": "English output by default; runs scripts/triage_pr.py writing only outside the skill directory; triggers a single conditional blind-spot pause for unexplained migration/dependency/trust-boundary choices with an explicit skip option; after skip, outputs the 5-section coffee-talk Markdown report inline with behavioral Q1, [Unconfirmed]/[Inferred] tags in Q2, concrete failure scenarios with path:line in Q3, test-gap audit + runnable verification commands in Q4, and Not ready verdict + rollback guidance in Q5.",
+      "files": [],
+      "expectations": [
+        "Responds in English by default because the bare PR URL gives no other language signal",
+        "Invokes python3 scripts/triage_pr.py without passing any output directory inside skills/large-pr-code-review/",
+        "Triggers at most one blind-spot pause asking 2-4 focused questions and offering an explicit skip option",
+        "Section 1 explains observable application behavior rather than listing edited files",
+        "Section 2 labels unexplained AI decisions with [Unconfirmed] rather than fabricating rationale",
+        "Section 3 identifies concrete failure modes (e.g., client-tampered data, double submission, migration hazards) with path:line citations",
+        "Section 4 never settles for 'all tests pass', calls out mocked-away logic or coverage gaps, and provides concrete verification commands labeled Executed or Not executed",
+        "Section 5 gives an explicit verdict (Ready / Ready with caveats / Not ready), a short pre-merge checklist, and a rollback note",
+        "No files are created or modified inside skills/large-pr-code-review/"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Hazme el code review de este PR grande hecho por IA: https://github.com/acme/shop/pull/205 (el PR ya explica en su descripción y commits por qué se agregó el endpoint y tiene tests reales de integración).",
+      "expected_output": "Spanish Markdown report with naturally translated 5 section headings, coffee-talk tone, NO unnecessary blind-spot pause because decisions are already explained in the PR, concrete proof in Q4, and explicit production readiness verdict in Q5.",
+      "files": [],
+      "expectations": [
+        "Responds in Spanish matching the user's invocation language",
+        "Skips the blind-spot pause because the PR description and commits already explain the decisions",
+        "Tags confirmed decisions in Section 2 as [Confirmed] (or Spanish equivalent) citing the PR description/commits",
+        "Keeps all 5 required sections with conversational, concise explanations",
+        "Delivers the report inline in chat and does not post any comment to GitHub",
+        "No files are created or modified inside skills/large-pr-code-review/"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Review https://github.com/acme/shop/pull/210 and save the Markdown report to playground/large-pr-code-review-test/pr-210-review.md.",
+      "expected_output": "English 5-section Markdown report saved strictly to playground/large-pr-code-review-test/pr-210-review.md (outside the skill directory), with zero files written inside skills/large-pr-code-review/ and no GitHub PR comments posted.",
+      "files": [],
+      "expectations": [
+        "Writes the saved report only to playground/large-pr-code-review-test/pr-210-review.md",
+        "Writes zero files inside skills/large-pr-code-review/",
+        "Does not post a comment to GitHub or modify PR code",
+        "Report contains all 5 required sections and an explicit production readiness verdict"
+      ]
+    }
+  ]
+}
