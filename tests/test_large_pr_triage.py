@@ -246,22 +246,41 @@ class TestTriagePR(unittest.TestCase):
                 m_run.side_effect = [
                     subprocess.CompletedProcess(["git"], 0, stdout="origin\tgit@github.com:acme/web.git (fetch)\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="feature/checkout\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="abc1234567890\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
                 ]
-                res = self.mod.detect_local_repo("acme", "web", tmp_path)
+                res = self.mod.detect_local_repo(
+                    "acme",
+                    "web",
+                    tmp_path,
+                    head_ref_name="feature/checkout",
+                    head_ref_oid="abc1234567890",
+                )
                 self.assertTrue(res["matched"])
                 self.assertEqual(res["current_branch"], "feature/checkout")
+                self.assertEqual(res["head_commit"], "abc1234567890")
+                self.assertTrue(res["branch_matches_pr"])
+                self.assertTrue(res["commit_matches_pr"])
                 self.assertTrue(res["clean_working_tree"])
 
-            # HTTPS match
+            # HTTPS match (different commit/branch)
             with mock.patch.object(self.mod.subprocess, "run") as m_run:
                 m_run.side_effect = [
                     subprocess.CompletedProcess(["git"], 0, stdout="origin\thttps://github.com/acme/web.git (fetch)\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="main\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="deadbeef\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout=" M src/app.ts\n", stderr=""),
                 ]
-                res = self.mod.detect_local_repo("acme", "web", tmp_path)
+                res = self.mod.detect_local_repo(
+                    "acme",
+                    "web",
+                    tmp_path,
+                    head_ref_name="feature/checkout",
+                    head_ref_oid="abc1234567890",
+                )
                 self.assertTrue(res["matched"])
+                self.assertFalse(res["branch_matches_pr"])
+                self.assertFalse(res["commit_matches_pr"])
                 self.assertFalse(res["clean_working_tree"])
 
             # Mismatch
@@ -285,6 +304,7 @@ class TestTriagePR(unittest.TestCase):
                         stderr="",
                     ),
                     subprocess.CompletedProcess(["git"], 0, stdout="feat/mr\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="1111aaaa\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
                 ]
                 res = self.mod.detect_local_repo(
@@ -307,6 +327,7 @@ class TestTriagePR(unittest.TestCase):
                         stderr="",
                     ),
                     subprocess.CompletedProcess(["git"], 0, stdout="main\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="2222bbbb\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
                 ]
                 res = self.mod.detect_local_repo(
@@ -328,6 +349,7 @@ class TestTriagePR(unittest.TestCase):
                         stderr="",
                     ),
                     subprocess.CompletedProcess(["git"], 0, stdout="feat/api\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="3333cccc\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
                 ]
                 res = self.mod.detect_local_repo(
@@ -477,7 +499,7 @@ class TestTriagePR(unittest.TestCase):
 
         buckets = self.mod.split_and_cap_diff(unified, max_lines_per_file=400, platform="gitlab")
         self.assertIn("CREATE TABLE invoices", buckets["critical"])
-        self.assertIn("glab mr diff", buckets["core"])
+        self.assertIn("glab mr diff", buckets["critical"])
         self.assertIn("src/legacy.py", buckets["core"])
 
     def test_run_triage_end_to_end_mocked_glab(self):
@@ -569,13 +591,13 @@ class TestTriagePR(unittest.TestCase):
             self.assertEqual(triage_data["pr"]["comments"][0]["body"], "Please double-check idempotency.")
             self.assertEqual(
                 triage_data["counts"],
-                {"critical": 1, "core": 1, "tests": 0, "docs": 0, "noise": 1},
+                {"critical": 2, "core": 0, "tests": 0, "docs": 0, "noise": 1},
             )
             for sig in ("empty_pr_description", "failing_ci_checks", "no_tests_changed"):
                 self.assertIn(sig, triage_data["signals"])
             self.assertIn("MR Triage Summary: !17", summary_text)
             self.assertIn(".gitlab-ci.yml", critical_diff)
-            self.assertIn("src/billing.py", core_diff)
+            self.assertIn("src/billing.py", critical_diff)
             self.assertNotIn("package-lock.json", core_diff)
             after_skill_files = set(SKILL_ROOT.rglob("*")) if SKILL_ROOT.exists() else set()
             self.assertEqual(before_skill_files, after_skill_files)
@@ -645,6 +667,7 @@ class TestTriagePR(unittest.TestCase):
                         stderr="",
                     ),
                     subprocess.CompletedProcess(["git"], 0, stdout="feat/port\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="4444dddd\n", stderr=""),
                     subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
                 ]
                 res = self.mod.detect_local_repo(
@@ -715,6 +738,229 @@ class TestTriagePR(unittest.TestCase):
                     )
                 self.assertIn("no token found", str(ctx.exception))
                 self.assertIn("--hostname gitlab.corp.internal", str(ctx.exception))
+
+    def test_classify_sensitive_files_as_critical(self):
+        """Finding 3 & 4: camelCase auth, payments, Firebase rules, infra, schemas, agent docs."""
+        sensitive_files = [
+            "src/authService.ts",
+            "src/authentication/index.ts",
+            "src/AuthController.cs",
+            "app/login.py",
+            "lib/payments/charge.ts",
+            "src/billing/invoice.ts",
+            "firestore.rules",
+            "storage.rules",
+            "infra/main.tf",
+            "serverless.yml",
+            "Dockerfile.prod",
+            ".gitlab-ci.yml",
+            "Jenkinsfile",
+            "src/db/schema.ts",
+            "db/schema.rb",
+            "CLAUDE.md",
+            "AGENTS.md",
+        ]
+        for path in sensitive_files:
+            with self.subTest(path=path):
+                self.assertEqual(self.mod.classify_file(path), "critical")
+
+        # Ensure camelCase boundary does not false-positive on unrelated words like "author"
+        self.assertEqual(self.mod.classify_file("src/author.ts"), "core")
+
+    def test_classify_real_code_in_build_dirs_not_noise_and_dart_generated_is_noise(self):
+        """Finding 4 & 7: source files in build/ are not noise; Dart generated files are noise."""
+        self.assertNotEqual(self.mod.classify_file("build/deploy.ts"), "noise")
+        self.assertNotEqual(self.mod.classify_file("src/build/release.py"), "noise")
+        self.assertEqual(self.mod.classify_file("dist/bundle.js"), "noise")
+        self.assertEqual(self.mod.classify_file("coverage/lcov.info"), "noise")
+        self.assertEqual(self.mod.classify_file("lib/model.g.dart"), "noise")
+        self.assertEqual(self.mod.classify_file("lib/x.freezed.dart"), "noise")
+
+    def test_split_and_cap_diff_writes_docs_bucket_and_promotes_critical_diff_content(self):
+        """Finding 3 & 4: docs.diff is saved and core files with critical diff patterns are promoted."""
+        raw_diff = (
+            "diff --git a/docs/runbook.md b/docs/runbook.md\n"
+            "--- a/docs/runbook.md\n"
+            "+++ b/docs/runbook.md\n"
+            "+## Rollback steps\n"
+            "diff --git a/src/utils/helper.py b/src/utils/helper.py\n"
+            "--- a/src/utils/helper.py\n"
+            "+++ b/src/utils/helper.py\n"
+            "+cursor.execute('ALTER TABLE users ADD COLUMN role TEXT')\n"
+        )
+        buckets = self.mod.split_and_cap_diff(raw_diff, max_lines_per_file=400)
+        self.assertIn("docs", buckets)
+        self.assertIn("Rollback steps", buckets["docs"])
+        self.assertIn("ALTER TABLE users", buckets["critical"])
+        self.assertNotIn("src/utils/helper.py", buckets["core"])
+
+    def test_detect_signals_tests_deleted_ci_incomplete_and_local_mismatch(self):
+        """Finding 5 & 6: detect tests_deleted, ci_incomplete, and local_checkout_mismatch."""
+        pr_meta = {
+            "body": "Detailed PR explanation for testing signals.",
+            "statusCheckRollup": [
+                {"name": "ci/build", "status": "IN_PROGRESS", "conclusion": ""},
+                {"name": "ci/lint", "status": "COMPLETED", "conclusion": "CANCELLED"},
+            ],
+        }
+        bucketed = {
+            "critical": [],
+            "core": [{"path": "src/app.py", "additions": 10, "deletions": 2}],
+            "tests": [{"path": "tests/test_app.py", "additions": 0, "deletions": 45}],
+            "docs": [],
+            "noise": [],
+        }
+        local_info = {
+            "matched": True,
+            "current_branch": "main",
+            "head_commit": "1111111",
+            "pr_head_ref": "feat/x",
+            "pr_head_commit": "2222222",
+            "branch_matches_pr": False,
+            "commit_matches_pr": False,
+        }
+        signals = self.mod.detect_signals(pr_meta, bucketed, local_info=local_info)
+        self.assertIn("tests_deleted", signals)
+        self.assertIn("ci_incomplete", signals)
+        self.assertIn("local_checkout_mismatch", signals)
+
+    def test_github_huge_pr_406_falls_back_to_paginated_files_api(self):
+        """Finding 1: when gh pr diff returns 406 too large, fall back to paginated PR files API."""
+        pr_meta = {
+            "number": 900,
+            "title": "Massive AI refactor",
+            "body": "Huge PR exceeding GitHub 300-file diff limit.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/massive",
+            "headRefOid": "abc999",
+            "additions": 25000,
+            "deletions": 1000,
+            "changedFiles": 350,
+            "commits": [{"messageHeadline": "feat: massive"}],
+            "files": [{"path": "src/app.ts", "additions": 10, "deletions": 2}],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        api_files = [
+            {
+                "filename": "src/authService.ts",
+                "status": "modified",
+                "additions": 12,
+                "deletions": 2,
+                "patch": "@@ -1,2 +1,3 @@\n+export function verify() { return true; }",
+            },
+            {
+                "filename": "src/giant_file.ts",
+                "status": "modified",
+                "additions": 5000,
+                "deletions": 0,
+                # No patch key -> omitted by GitHub API
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "huge-out"
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(pr_meta), stderr=""),
+                    subprocess.CompletedProcess(
+                        ["gh"],
+                        1,
+                        stdout="",
+                        stderr="HTTP 406: Sorry, the diff exceeded the maximum number of files (300).",
+                    ),
+                    subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(api_files), stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                result = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/900",
+                    output_dir=out_dir,
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(result["triage_json"]).read_text())
+            summary_text = Path(result["triage_summary"]).read_text()
+            critical_diff = (Path(result["diffs_dir"]) / "critical.diff").read_text()
+            core_diff = (Path(result["diffs_dir"]) / "core.diff").read_text()
+
+            self.assertTrue(triage_data["diff_fallback"]["used"])
+            self.assertEqual(triage_data["diff_fallback"]["strategy"], "github_files_api")
+            self.assertIn("src/giant_file.ts", triage_data["diff_fallback"]["omitted_files"])
+            self.assertIn("diff_incomplete", triage_data["signals"])
+            self.assertIn("src/authService.ts", critical_diff)
+            self.assertIn("GITHUB DIFF OMITTED", core_diff)
+            self.assertIn("Fallback", summary_text)
+
+    def test_github_huge_pr_falls_back_to_local_git_diff_when_api_fails(self):
+        """Finding 1: when both gh pr diff (406) and paginated API fail, fall back to local git diff."""
+        pr_meta = {
+            "number": 901,
+            "title": "Massive PR with local checkout",
+            "body": "Exceeds API limits; local checkout available.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/huge-local",
+            "headRefOid": "cafe1234",
+            "additions": 21000,
+            "deletions": 500,
+            "changedFiles": 310,
+            "commits": [{"messageHeadline": "feat: huge"}],
+            "files": [{"path": "src/app.ts", "additions": 20, "deletions": 5}],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        local_diff = (
+            "diff --git a/src/app.ts b/src/app.ts\n"
+            "--- a/src/app.ts\n"
+            "+++ b/src/app.ts\n"
+            "+export const ok = true;\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "huge-local-out"
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(pr_meta), stderr=""),
+                    subprocess.CompletedProcess(
+                        ["gh"], 1, stdout="", stderr="HTTP 406: diff is too large"
+                    ),
+                    subprocess.CompletedProcess(
+                        ["gh"], 1, stdout="", stderr="HTTP 422: pagination failed"
+                    ),
+                    subprocess.CompletedProcess(["git"], 0, stdout=local_diff, stderr=""),
+                    subprocess.CompletedProcess(
+                        ["git"], 0, stdout="origin\thttps://github.com/acme/web.git (fetch)\n", stderr=""
+                    ),
+                    subprocess.CompletedProcess(["git"], 0, stdout="feat/huge-local\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="cafe1234\n", stderr=""),
+                    subprocess.CompletedProcess(["git"], 0, stdout="", stderr=""),
+                ]
+                result = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/901",
+                    output_dir=out_dir,
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(result["triage_json"]).read_text())
+            core_diff = (Path(result["diffs_dir"]) / "core.diff").read_text()
+            self.assertTrue(triage_data["diff_fallback"]["used"])
+            self.assertEqual(triage_data["diff_fallback"]["strategy"], "local_git_diff")
+            self.assertFalse(triage_data["diff_fallback"]["incomplete"])
+            self.assertTrue(triage_data["local_repo"]["commit_matches_pr"])
+            self.assertIn("export const ok = true;", core_diff)
+
+    def test_evals_json_and_fixtures_are_valid_and_present(self):
+        """Finding 8: evals/evals.json includes valid fixture files for every eval case."""
+        evals_path = SKILL_ROOT / "evals" / "evals.json"
+        data = json.loads(evals_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["skill_name"], "large-pr-code-review")
+        self.assertGreaterEqual(len(data["evals"]), 4)
+        for ev in data["evals"]:
+            self.assertTrue(ev.get("files"), f"Eval {ev['id']} must include fixture files")
+            for rel_path in ev["files"]:
+                fixture_path = SKILL_ROOT / rel_path
+                self.assertTrue(fixture_path.exists(), f"Missing fixture: {fixture_path}")
+                if fixture_path.suffix == ".json":
+                    json.loads(fixture_path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

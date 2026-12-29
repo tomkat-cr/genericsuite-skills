@@ -41,6 +41,7 @@ GH_VIEW_FIELDS = ",".join(
         "author",
         "baseRefName",
         "headRefName",
+        "headRefOid",
         "commits",
         "files",
         "comments",
@@ -75,6 +76,11 @@ NOISE_SUFFIXES = (
     ".pb.go",
     "_pb2.py",
     "_pb2_grpc.py",
+    ".g.dart",
+    ".freezed.dart",
+    ".gr.dart",
+    ".mocks.dart",
+    ".gen.dart",
     ".png",
     ".jpg",
     ".jpeg",
@@ -92,15 +98,44 @@ NOISE_SUFFIXES = (
     ".tar.gz",
 )
 
-NOISE_DIR_PARTS = {
+ALWAYS_NOISE_DIR_PARTS = {
     "node_modules",
-    "vendor",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "__snapshots__",
+    "__pycache__",
+    ".pytest_cache",
+}
+
+BUILD_ARTIFACT_DIR_PARTS = {
     "dist",
     "build",
-    ".next",
     "coverage",
-    "__snapshots__",
 }
+
+BUILD_ARTIFACT_SUFFIXES = (
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".map",
+    ".d.ts",
+    ".html",
+    ".xml",
+    ".json",
+    ".lcov",
+    ".info",
+    ".pyc",
+    ".pyo",
+    ".class",
+    ".o",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".wasm",
+    ".tsbuildinfo",
+)
 
 DEP_MANIFEST_NAMES = {
     "package.json",
@@ -117,6 +152,48 @@ DEP_MANIFEST_NAMES = {
     "pubspec.yaml",
 }
 
+CRITICAL_FILENAMES = {
+    "dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    ".gitlab-ci.yml",
+    ".gitlab-ci.yaml",
+    "jenkinsfile",
+    "serverless.yml",
+    "serverless.yaml",
+    "serverless.ts",
+    "serverless.js",
+    "firestore.rules",
+    "storage.rules",
+    "database.rules.json",
+    "firebase.json",
+    "fly.toml",
+    "render.yaml",
+    "vercel.json",
+    "netlify.toml",
+    "procfile",
+    "claude.md",
+    "agents.md",
+    "gemini.md",
+    ".cursorrules",
+    "copilot-instructions.md",
+}
+
+CRITICAL_FILENAME_PREFIXES = (
+    "dockerfile.",
+    "docker-compose.",
+    "jenkinsfile.",
+    ".env",
+)
+
+CRITICAL_SUFFIXES = (
+    ".sql",
+    ".tf",
+    ".tfvars",
+    ".hcl",
+    ".rules",
+)
+
 CRITICAL_DIR_MARKERS = (
     "migrations/",
     "/migrations/",
@@ -129,14 +206,91 @@ CRITICAL_DIR_MARKERS = (
     "/.gitlab/",
     "terraform/",
     "/terraform/",
+    "infra/",
+    "/infra/",
+    "infrastructure/",
+    "/infrastructure/",
     "k8s/",
     "/k8s/",
     "helm/",
     "/helm/",
+    "deploy/",
+    "/deploy/",
 )
 
-AUTH_SECURITY_RE = re.compile(
-    r"(^|/)(auth|oauth|jwt|session|security|permission|permissions|rbac|acl|guard|guards|middleware|middlewares|cors|csrf|crypto)(/|\.|_|-)",
+AUTH_SECURITY_TOKENS = {
+    "auth",
+    "authn",
+    "authz",
+    "authentication",
+    "authorization",
+    "oauth",
+    "oauth2",
+    "oidc",
+    "jwt",
+    "session",
+    "sessions",
+    "security",
+    "permission",
+    "permissions",
+    "rbac",
+    "acl",
+    "guard",
+    "guards",
+    "middleware",
+    "middlewares",
+    "cors",
+    "csrf",
+    "crypto",
+    "login",
+    "signin",
+    "signup",
+    "password",
+    "passwords",
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+}
+
+PAYMENT_BILLING_TOKENS = {
+    "payment",
+    "payments",
+    "billing",
+    "invoice",
+    "invoices",
+    "stripe",
+    "paypal",
+    "payout",
+    "payouts",
+    "refund",
+    "refunds",
+    "charge",
+    "charges",
+}
+
+SCHEMA_STEMS = {
+    "schema",
+    "schemas",
+}
+
+DIFF_CRITICAL_RE = re.compile(
+    r"\b("
+    r"(?:CREATE|ALTER|DROP)\s+(?:TABLE|COLUMN|INDEX|DATABASE|SCHEMA|POLICY|ROLE)"
+    r"|jwt\.(?:verify|decode|sign)"
+    r"|verify_signature"
+    r"|bcrypt|argon2|scrypt|pbkdf2"
+    r"|hmac\.new"
+    r"|Access-Control-Allow-Origin"
+    r"|dangerouslySetInnerHTML"
+    r"|stripe\.(?:charges|paymentIntents|checkout|subscriptions|refunds)"
+    r"|PaymentIntent"
+    r")\b",
+    re.IGNORECASE,
+)
+
+DIFF_TOO_LARGE_RE = re.compile(
+    r"(406|too_large|too large|exceeded|maximum number of files|not acceptable)",
     re.IGNORECASE,
 )
 
@@ -146,9 +300,43 @@ TEST_PATH_RE = re.compile(
 )
 
 MIGRATION_PATH_RE = re.compile(
-    r"(^|/)(migrations?|alembic|prisma)(/|$)|\.sql$|schema\.prisma$",
+    r"(^|/)(migrations?|alembic|prisma)(/|$)|\.sql$|(^|/)schemas?\.[^/]+$",
     re.IGNORECASE,
 )
+
+
+def _tokenize_path(path: str) -> list[str]:
+    """Split a path into lowercase word tokens, preserving camelCase and PascalCase boundaries."""
+    normalized = path.replace("\\", "/")
+    tokens: list[str] = []
+    for raw_part in re.split(r"[/._-]+", normalized):
+        if not raw_part:
+            continue
+        split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw_part)
+        split_camel = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", split_camel)
+        for tok in split_camel.split("_"):
+            if tok:
+                tokens.append(tok.lower())
+    return tokens
+
+
+def _has_auth_security_token(path: str) -> bool:
+    return any(tok in AUTH_SECURITY_TOKENS for tok in _tokenize_path(path))
+
+
+def _has_payment_billing_token(path: str) -> bool:
+    return any(tok in PAYMENT_BILLING_TOKENS for tok in _tokenize_path(path))
+
+
+def _chunk_has_critical_diff_content(chunk_lines: list[str]) -> bool:
+    """Return True if added/removed diff lines contain high-risk schema, auth, or payment patterns."""
+    for line in chunk_lines:
+        if (line.startswith("+") and not line.startswith("+++ ")) or (
+            line.startswith("-") and not line.startswith("--- ")
+        ):
+            if DIFF_CRITICAL_RE.search(line[1:]):
+                return True
+    return False
 
 
 def parse_review_url(url: str) -> dict[str, Any]:
@@ -226,10 +414,18 @@ def classify_file(path: str) -> str:
     lower = normalized.lower()
     parts = [p for p in lower.split("/") if p]
     name = parts[-1] if parts else lower
+    dir_parts = parts[:-1]
+    stem = Path(name).stem
 
-    if name in NOISE_FILENAMES or any(p in NOISE_DIR_PARTS for p in parts):
+    if name in NOISE_FILENAMES or any(p in ALWAYS_NOISE_DIR_PARTS for p in parts):
+        return "noise"
+    if parts and parts[0] == "vendor":
         return "noise"
     if any(lower.endswith(suffix) for suffix in NOISE_SUFFIXES):
+        return "noise"
+    if any(p in BUILD_ARTIFACT_DIR_PARTS for p in dir_parts) and any(
+        lower.endswith(suffix) for suffix in BUILD_ARTIFACT_SUFFIXES
+    ):
         return "noise"
 
     if TEST_PATH_RE.search(normalized):
@@ -237,19 +433,14 @@ def classify_file(path: str) -> str:
 
     if (
         name in DEP_MANIFEST_NAMES
-        or name.startswith("requirements")
-        and name.endswith(".txt")
-        or name in {
-            "dockerfile",
-            "docker-compose.yml",
-            "docker-compose.yaml",
-            ".gitlab-ci.yml",
-            ".gitlab-ci.yaml",
-        }
-        or name.startswith(".env")
-        or lower.endswith(".sql")
+        or (name.startswith("requirements") and name.endswith(".txt"))
+        or name in CRITICAL_FILENAMES
+        or any(name.startswith(prefix) for prefix in CRITICAL_FILENAME_PREFIXES)
+        or any(lower.endswith(suffix) for suffix in CRITICAL_SUFFIXES)
+        or stem in SCHEMA_STEMS
         or any(marker in lower for marker in CRITICAL_DIR_MARKERS)
-        or AUTH_SECURITY_RE.search(normalized)
+        or _has_auth_security_token(normalized)
+        or _has_payment_billing_token(normalized)
     ):
         return "critical"
 
@@ -294,10 +485,13 @@ def _extract_diff_path(header_line: str, chunk_lines: list[str]) -> str:
 
 
 def split_and_cap_diff(
-    raw_diff: str, max_lines_per_file: int = 400, platform: str = "github"
+    raw_diff: str,
+    max_lines_per_file: int = 400,
+    platform: str = "github",
+    promoted_paths: set[str] | None = None,
 ) -> dict[str, str]:
-    """Split a unified diff into critical/core/tests buckets, skipping noise and capping huge files."""
-    bucket_chunks: dict[str, list[str]] = {"critical": [], "core": [], "tests": []}
+    """Split a unified diff into critical/core/tests/docs buckets, skipping noise and capping huge files."""
+    bucket_chunks: dict[str, list[str]] = {"critical": [], "core": [], "tests": [], "docs": []}
     if not raw_diff.strip():
         return {k: "" for k in bucket_chunks}
 
@@ -319,6 +513,10 @@ def split_and_cap_diff(
             continue
         file_path = _extract_diff_path(chunk[0], chunk)
         bucket = classify_file(file_path)
+        if bucket == "core" and _chunk_has_critical_diff_content(chunk):
+            bucket = "critical"
+            if promoted_paths is not None:
+                promoted_paths.add(file_path)
         if bucket not in bucket_chunks:
             continue
         if len(chunk) > max_lines_per_file:
@@ -335,9 +533,12 @@ def split_and_cap_diff(
 
 
 def detect_signals(
-    pr_meta: dict[str, Any], bucketed_files: dict[str, list[dict[str, Any]]]
+    pr_meta: dict[str, Any],
+    bucketed_files: dict[str, list[dict[str, Any]]],
+    local_info: dict[str, Any] | None = None,
+    diff_fallback: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Derive deterministic review/risk signals from PR metadata and file buckets."""
+    """Derive deterministic review/risk signals from PR metadata, file buckets, and local state."""
     signals: list[str] = []
     critical_paths = [f.get("path", "") for f in bucketed_files.get("critical", [])]
 
@@ -351,7 +552,7 @@ def detect_signals(
     ):
         signals.append("dependencies_changed")
 
-    if any(AUTH_SECURITY_RE.search(p) for p in critical_paths):
+    if any(_has_auth_security_token(p) for p in critical_paths):
         signals.append("auth_or_security_touched")
 
     body = (pr_meta.get("body") or "").strip()
@@ -367,8 +568,35 @@ def detect_signals(
     ):
         signals.append("failing_ci_checks")
 
-    if not bucketed_files.get("tests"):
+    if any(
+        (c.get("conclusion") or "").upper() in {"CANCELLED", "CANCELED", "STALE", "STARTUP_FAILURE"}
+        or (c.get("status") or "").upper()
+        in {"IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED", "RUNNING", "CREATED", "MANUAL", "CANCELED", "CANCELLED"}
+        or (c.get("state") or "").upper() in {"PENDING", "EXPECTED"}
+        for c in checks
+        if isinstance(c, dict)
+    ):
+        signals.append("ci_incomplete")
+
+    test_files = bucketed_files.get("tests") or []
+    if not test_files:
         signals.append("no_tests_changed")
+    elif any(
+        f.get("status") == "removed"
+        or bool(f.get("deleted_file"))
+        or (f.get("additions", 0) == 0 and f.get("deletions", 0) > 0)
+        for f in test_files
+    ):
+        signals.append("tests_deleted")
+
+    if local_info and local_info.get("matched"):
+        commit_match = local_info.get("commit_matches_pr")
+        branch_match = local_info.get("branch_matches_pr")
+        if commit_match is False or (commit_match is None and branch_match is False):
+            signals.append("local_checkout_mismatch")
+
+    if diff_fallback and (diff_fallback.get("incomplete") or diff_fallback.get("omitted_files")):
+        signals.append("diff_incomplete")
 
     return signals
 
@@ -409,12 +637,19 @@ def detect_local_repo(
     search_path: Path,
     host: str = "github.com",
     project_path: str | None = None,
+    head_ref_name: str | None = None,
+    head_ref_oid: str | None = None,
 ) -> dict[str, Any]:
-    """Check whether search_path is a local git clone matching <host>/<project_path>."""
+    """Check whether search_path is a local git clone matching <host>/<project_path> and compare HEAD."""
     result: dict[str, Any] = {
         "matched": False,
         "path": str(search_path.resolve()),
         "current_branch": None,
+        "head_commit": None,
+        "pr_head_ref": head_ref_name or None,
+        "pr_head_commit": head_ref_oid or None,
+        "branch_matches_pr": None,
+        "commit_matches_pr": None,
         "clean_working_tree": None,
     }
     try:
@@ -438,14 +673,28 @@ def detect_local_repo(
         text=True,
         check=False,
     )
+    commit_proc = subprocess.run(
+        ["git", "-C", str(search_path), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     status_proc = subprocess.run(
         ["git", "-C", str(search_path), "status", "--porcelain"],
         capture_output=True,
         text=True,
         check=False,
     )
+    current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    head_commit = commit_proc.stdout.strip() if commit_proc.returncode == 0 else None
+
     result["matched"] = True
-    result["current_branch"] = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
+    result["current_branch"] = current_branch
+    result["head_commit"] = head_commit
+    if current_branch and head_ref_name:
+        result["branch_matches_pr"] = current_branch == head_ref_name
+    if head_commit and head_ref_oid:
+        result["commit_matches_pr"] = head_commit.lower() == head_ref_oid.lower()
     result["clean_working_tree"] = (
         status_proc.stdout.strip() == "" if status_proc.returncode == 0 else None
     )
@@ -587,15 +836,147 @@ def _build_gitlab_unified_diff(
     return unified, files, total_add, total_del
 
 
-def _fetch_github_pr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _build_github_api_unified_diff(
+    api_files: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]], list[str]]:
+    """Reconstruct unified diff text, normalized file entries, and omitted paths from GitHub `/files`."""
+    chunks: list[str] = []
+    files: list[dict[str, Any]] = []
+    omitted_files: list[str] = []
+
+    for entry in api_files:
+        if not isinstance(entry, dict):
+            continue
+        new_path = entry.get("filename") or "unknown"
+        old_path = entry.get("previous_filename") or new_path
+        status = (entry.get("status") or "modified").lower()
+        additions = int(entry.get("additions") or 0)
+        deletions = int(entry.get("deletions") or 0)
+        patch = (entry.get("patch") or "").rstrip("\n")
+
+        files.append(
+            {
+                "path": new_path,
+                "additions": additions,
+                "deletions": deletions,
+                "status": status,
+            }
+        )
+
+        header = [f"diff --git a/{old_path} b/{new_path}"]
+        if status == "renamed" and old_path != new_path:
+            header.append(f"rename from {old_path}")
+            header.append(f"rename to {new_path}")
+        header.append("--- /dev/null" if status == "added" else f"--- a/{old_path}")
+        header.append("+++ /dev/null" if status == "removed" else f"+++ b/{new_path}")
+        if patch:
+            header.append(patch)
+        else:
+            if classify_file(new_path) != "noise":
+                omitted_files.append(new_path)
+            header.append(
+                f"# [GITHUB DIFF OMITTED: patch not returned by paginated API for {new_path} "
+                "— inspect via local `git diff` or GitHub web UI]"
+            )
+        chunks.append("\n".join(header))
+
+    unified = ("\n\n".join(chunks) + "\n") if chunks else ""
+    return unified, files, omitted_files
+
+
+def _try_local_git_diff(
+    search_path: Path, base_ref: str, head_ref: str, head_oid: str = ""
+) -> str | None:
+    """Attempt to generate a unified diff from a matching local git checkout."""
+    candidates: list[tuple[str, str]] = []
+    if base_ref and head_oid:
+        candidates.append((f"origin/{base_ref}", head_oid))
+        candidates.append((base_ref, head_oid))
+    if base_ref and head_ref:
+        candidates.append((f"origin/{base_ref}", f"origin/{head_ref}"))
+        candidates.append((base_ref, head_ref))
+
+    for base_spec, head_spec in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(search_path), "diff", f"{base_spec}...{head_spec}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            return None
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+    return None
+
+
+def _fetch_github_pr(
+    parsed: dict[str, Any], search_path: Path | None = None
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
     canonical_url = parsed["canonical_url"]
     meta_raw = _run_gh(["pr", "view", canonical_url, "--json", GH_VIEW_FIELDS])
     pr_meta = json.loads(meta_raw)
-    raw_diff = _run_gh(["pr", "diff", canonical_url])
-    return pr_meta, raw_diff
+    diff_fallback: dict[str, Any] = {
+        "used": False,
+        "strategy": None,
+        "reason": None,
+        "omitted_files": [],
+        "incomplete": False,
+    }
+    try:
+        raw_diff = _run_gh(["pr", "diff", canonical_url])
+        return pr_meta, raw_diff, diff_fallback
+    except RuntimeError as exc:
+        err_msg = str(exc)
+        if not DIFF_TOO_LARGE_RE.search(err_msg):
+            raise
+
+        owner = parsed["owner"]
+        repo = parsed["repo"]
+        number = parsed["number"]
+        try:
+            api_raw = _run_gh(
+                ["api", f"repos/{owner}/{repo}/pulls/{number}/files", "--paginate"]
+            )
+            api_files = _parse_json_stream(api_raw)
+            raw_diff, normalized_files, omitted_files = _build_github_api_unified_diff(api_files)
+            if len(normalized_files) >= len(pr_meta.get("files") or []):
+                pr_meta["files"] = normalized_files
+            changed_total = int(pr_meta.get("changedFiles") or len(normalized_files))
+            diff_fallback.update(
+                {
+                    "used": True,
+                    "strategy": "github_files_api",
+                    "reason": err_msg,
+                    "omitted_files": omitted_files,
+                    "incomplete": bool(omitted_files) or changed_total > len(normalized_files),
+                }
+            )
+            return pr_meta, raw_diff, diff_fallback
+        except RuntimeError:
+            if search_path is not None:
+                local_diff = _try_local_git_diff(
+                    search_path,
+                    pr_meta.get("baseRefName", ""),
+                    pr_meta.get("headRefName", ""),
+                    pr_meta.get("headRefOid", ""),
+                )
+                if local_diff is not None:
+                    diff_fallback.update(
+                        {
+                            "used": True,
+                            "strategy": "local_git_diff",
+                            "reason": err_msg,
+                            "omitted_files": [],
+                            "incomplete": False,
+                        }
+                    )
+                    return pr_meta, local_diff, diff_fallback
+            raise
 
 
-def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
     host = parsed["host"]
     has_port = _strip_port(host) != host.lower()
     api_prefix = ["api"] if has_port else ["api", "--hostname", host]
@@ -609,6 +990,21 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
     diffs_raw = _run_glab([*api_prefix, f"{base_ep}/diffs", "--paginate"], host=host)
     diff_entries = _parse_json_stream(diffs_raw)
     raw_diff, files, total_add, total_del = _build_gitlab_unified_diff(diff_entries)
+    omitted_files = [
+        (e.get("new_path") or e.get("old_path") or "unknown")
+        for e in diff_entries
+        if isinstance(e, dict)
+        and not (e.get("diff") or "").strip()
+        and (e.get("too_large") or e.get("collapsed"))
+        and classify_file(e.get("new_path") or e.get("old_path") or "unknown") != "noise"
+    ]
+    diff_fallback: dict[str, Any] = {
+        "used": False,
+        "strategy": None,
+        "reason": "GitLab omitted large or collapsed file diffs" if omitted_files else None,
+        "omitted_files": omitted_files,
+        "incomplete": bool(omitted_files),
+    }
 
     commits_raw = _run_glab([*api_prefix, f"{base_ep}/commits", "--paginate"], host=host)
     raw_commits = _parse_json_stream(commits_raw)
@@ -648,6 +1044,8 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
             }
         )
 
+    diff_refs = mr_meta.get("diff_refs") or {}
+    head_sha = diff_refs.get("head_sha") or mr_meta.get("sha") or ""
     normalized_meta = {
         "number": mr_meta.get("iid", iid),
         "title": mr_meta.get("title", ""),
@@ -655,6 +1053,7 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "author": {"login": (mr_meta.get("author") or {}).get("username", "")},
         "baseRefName": mr_meta.get("target_branch", ""),
         "headRefName": mr_meta.get("source_branch", ""),
+        "headRefOid": head_sha,
         "additions": total_add,
         "deletions": total_del,
         "changedFiles": len(files),
@@ -664,7 +1063,7 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "reviews": [],
         "statusCheckRollup": status_checks,
     }
-    return normalized_meta, raw_diff
+    return normalized_meta, raw_diff, diff_fallback
 
 
 def render_triage_summary(triage: dict[str, Any]) -> str:
@@ -679,6 +1078,21 @@ def render_triage_summary(triage: dict[str, Any]) -> str:
     heading_label = "MR Triage Summary" if is_gitlab else "PR Triage Summary"
     ref_prefix = "!" if is_gitlab else "#"
 
+    diff_fallback = triage.get("diff_fallback") or {}
+    if local.get("matched"):
+        checkout_note = f"commit_matches_pr={local.get('commit_matches_pr')}"
+        if local.get("commit_matches_pr") is False:
+            checkout_note += (
+                f" (WARNING: local HEAD `{local.get('head_commit')}` != PR head "
+                f"`{local.get('pr_head_commit')}`)"
+            )
+        review_mode_line = (
+            f"- **Review Mode:** Local repo matched (`{local['path']}`, branch `{local['current_branch']}`, "
+            f"clean={local['clean_working_tree']}, {checkout_note})"
+        )
+    else:
+        review_mode_line = "- **Review Mode:** Remote-only (no matching local git repo detected)"
+
     lines = [
         f"# {heading_label}: {ref_prefix}{pr['number']} — {pr['title']}",
         "",
@@ -689,15 +1103,21 @@ def render_triage_summary(triage: dict[str, Any]) -> str:
             f"- **Buckets:** {counts['critical']} critical, {counts['core']} core, "
             f"{counts['tests']} tests, {counts['docs']} docs, {counts['noise']} noise skipped"
         ),
-        (
-            f"- **Review Mode:** Local repo matched (`{local['path']}`, branch `{local['current_branch']}`, "
-            f"clean={local['clean_working_tree']})"
-            if local.get("matched")
-            else "- **Review Mode:** Remote-only (no matching local git repo detected)"
-        ),
+        review_mode_line,
         f"- **Signals:** {', '.join(signals) if signals else 'none'}",
-        "",
     ]
+
+    if diff_fallback.get("used") or diff_fallback.get("incomplete"):
+        omitted = diff_fallback.get("omitted_files") or []
+        strategy = diff_fallback.get("strategy") or "platform_omission"
+        lines.append(
+            f"- **Diff Fallback / Completeness:** strategy=`{strategy}`, "
+            f"incomplete={bool(diff_fallback.get('incomplete'))}, "
+            f"omitted_files={len(omitted)}"
+            + (f" ({', '.join(omitted[:10])})" if omitted else "")
+        )
+
+    lines.append("")
 
     for bucket_name in ("critical", "core", "tests", "docs", "noise"):
         items = buckets.get(bucket_name, [])
@@ -742,10 +1162,19 @@ def run_triage(
         resolved_out = validate_output_dir(output_dir, skill_root=skill_root)
         resolved_out.mkdir(parents=True, exist_ok=True)
 
+    search_path = local_repo if local_repo is not None else Path.cwd()
     if platform == "gitlab":
-        pr_meta, raw_diff = _fetch_gitlab_mr(parsed)
+        pr_meta, raw_diff, diff_fallback = _fetch_gitlab_mr(parsed)
     else:
-        pr_meta, raw_diff = _fetch_github_pr(parsed)
+        pr_meta, raw_diff, diff_fallback = _fetch_github_pr(parsed, search_path=search_path)
+
+    promoted_paths: set[str] = set()
+    split_diffs = split_and_cap_diff(
+        raw_diff,
+        max_lines_per_file=max_lines,
+        platform=platform,
+        promoted_paths=promoted_paths,
+    )
 
     buckets: dict[str, list[dict[str, Any]]] = {
         "critical": [],
@@ -756,18 +1185,29 @@ def run_triage(
     }
     for file_info in pr_meta.get("files") or []:
         path = file_info.get("path", "")
-        buckets[classify_file(path)].append(
-            {
-                "path": path,
-                "additions": file_info.get("additions", 0),
-                "deletions": file_info.get("deletions", 0),
-            }
-        )
+        bucket = classify_file(path)
+        if bucket == "core" and path in promoted_paths:
+            bucket = "critical"
+        entry: dict[str, Any] = {
+            "path": path,
+            "additions": file_info.get("additions", 0),
+            "deletions": file_info.get("deletions", 0),
+        }
+        if file_info.get("status"):
+            entry["status"] = file_info["status"]
+        buckets[bucket].append(entry)
 
-    signals = detect_signals(pr_meta, buckets)
-    search_path = local_repo if local_repo is not None else Path.cwd()
     local_info = detect_local_repo(
-        owner, repo, search_path, host=host, project_path=project_path
+        owner,
+        repo,
+        search_path,
+        host=host,
+        project_path=project_path,
+        head_ref_name=pr_meta.get("headRefName", ""),
+        head_ref_oid=pr_meta.get("headRefOid", ""),
+    )
+    signals = detect_signals(
+        pr_meta, buckets, local_info=local_info, diff_fallback=diff_fallback
     )
 
     triage_payload = {
@@ -784,6 +1224,7 @@ def run_triage(
             "author": (pr_meta.get("author") or {}).get("login", ""),
             "baseRefName": pr_meta.get("baseRefName", ""),
             "headRefName": pr_meta.get("headRefName", ""),
+            "headRefOid": pr_meta.get("headRefOid", ""),
             "additions": pr_meta.get("additions", 0),
             "deletions": pr_meta.get("deletions", 0),
             "changedFiles": pr_meta.get("changedFiles", len(pr_meta.get("files") or [])),
@@ -795,12 +1236,13 @@ def run_triage(
         "counts": {k: len(v) for k, v in buckets.items()},
         "signals": signals,
         "local_repo": local_info,
+        "diff_fallback": diff_fallback,
+        "promoted_from_diff": sorted(promoted_paths),
         "buckets": buckets,
     }
 
     diffs_dir = resolved_out / "diffs"
     diffs_dir.mkdir(parents=True, exist_ok=True)
-    split_diffs = split_and_cap_diff(raw_diff, max_lines_per_file=max_lines, platform=platform)
     for bucket_name, content in split_diffs.items():
         (diffs_dir / f"{bucket_name}.diff").write_text(content, encoding="utf-8")
 

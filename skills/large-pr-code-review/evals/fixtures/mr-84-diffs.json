@@ -1,0 +1,18 @@
+[
+  {
+    "old_path": ".gitlab-ci.yml",
+    "new_path": ".gitlab-ci.yml",
+    "new_file": false,
+    "renamed_file": false,
+    "deleted_file": false,
+    "diff": "@@ -1,3 +1,7 @@\n stages:\n   - test\n   - deploy\n+deploy_webhook_worker:\n+  stage: deploy\n+  script:\n+    - ./scripts/deploy-worker.sh\n"
+  },
+  {
+    "old_path": "src/billing/webhookRetry.ts",
+    "new_path": "src/billing/webhookRetry.ts",
+    "new_file": true,
+    "renamed_file": false,
+    "deleted_file": false,
+    "diff": "@@ -0,0 +1,8 @@\n+export async function retryWebhook(event, client) {\n+  for (let attempt = 0; attempt < 3; attempt++) {\n+    const res = await client.post(event.url, event.payload);\n+    if (res.ok) return true;\n+  }\n+  return false;\n+}\n"
+  }
+]

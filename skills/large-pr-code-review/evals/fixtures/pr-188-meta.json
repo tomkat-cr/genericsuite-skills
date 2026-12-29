@@ -1,0 +1,27 @@
+{
+  "number": 188,
+  "title": "Add express checkout endpoint",
+  "body": "WIP express checkout",
+  "author": { "login": "ai-bot" },
+  "baseRefName": "main",
+  "headRefName": "feat/express-checkout",
+  "headRefOid": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+  "additions": 145,
+  "deletions": 12,
+  "changedFiles": 5,
+  "commits": [
+    { "messageHeadline": "feat: add express checkout" }
+  ],
+  "files": [
+    { "path": "migrations/20261229_add_orders.sql", "additions": 18, "deletions": 0 },
+    { "path": "package.json", "additions": 3, "deletions": 0 },
+    { "path": "package-lock.json", "additions": 90, "deletions": 10 },
+    { "path": "lib/payments/charge.ts", "additions": 22, "deletions": 2 },
+    { "path": "tests/charge.spec.ts", "additions": 12, "deletions": 0 }
+  ],
+  "comments": [],
+  "reviews": [],
+  "statusCheckRollup": [
+    { "name": "ci/unit", "status": "COMPLETED", "conclusion": "SUCCESS" }
+  ]
+}

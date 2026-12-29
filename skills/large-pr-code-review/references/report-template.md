@@ -31,8 +31,8 @@ Produce the report inline in Markdown using the exact 5-section layout below (on
 
 - **PR / MR:** <github-pr-or-gitlab-mr-url> (`<head>` -> `<base>`)
 - **Scope:** <total> files changed (<noise> noise skipped, <critical> critical, <core> core, <tests> tests, <docs> docs)
-- **Review mode:** `Local repo + GitHub` | `Local repo + GitLab` | `Remote-only`
-- **Context notes:** *(Optional — mention if the developer provided extra context/chat excerpts, or if blind spots were left unconfirmed)*
+- **Review mode:** `Local repo + GitHub` | `Local repo + GitLab` | `Remote-only` *(note if `local_checkout_mismatch` was detected)*
+- **Context notes:** *(Optional — mention if the developer provided extra context/chat excerpts, if blind spots were left unconfirmed, or if `diff_incomplete` left specific files uninspected)*
 
 ---
 
