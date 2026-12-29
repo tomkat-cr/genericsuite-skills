@@ -1,6 +1,9 @@
 ---
 name: store-publication-review
-description: Use this when reviewing an app or software project before publishing it to the App Store or Google Play: technical requirements, privacy, accounts, AI, metadata, and a blockers report.
+description: Use this when reviewing an app or software project before publishing it to the App Store or Google Play. It reviews technical requirements, privacy, accounts, AI, metadata, and a blockers report.
+metadata:
+  author: Juan Camilo Villada @JuanCamCVillada
+  version: "1.0.0"
 ---
 
 # Publication Review (App Store and Google Play)

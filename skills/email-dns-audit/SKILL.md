@@ -1,10 +1,10 @@
 ---
 name: email-dns-audit
-description: Use when auditing or troubleshooting email DNS records (MX, SPF, DKIM, DMARC, NS delegation) or SMTP delivery failures for any domain or AWS Route 53 hosted zone — emails not arriving, bounces, 550 Sender verify failed, NXDOMAIN MX hosts, SPF PermError, split DKIM TXT records, or malformed DMARC records. Triggers: "emails not arriving", "check email DNS", "audit MX SPF DKIM DMARC", "550 Sender verify failed", "Route 53 email", "mail bounce", "DMARC failing", "DKIM invalid".
+description: Use when auditing or troubleshooting email DNS records (MX, SPF, DKIM, DMARC, NS delegation) or SMTP delivery failures for any domain or AWS Route 53 hosted zone — emails not arriving, bounces, 550 Sender verify failed, NXDOMAIN MX hosts, SPF PermError, split DKIM TXT records, or malformed DMARC records. Triggers "emails not arriving", "check email DNS", "audit MX SPF DKIM DMARC", "550 Sender verify failed", "Route 53 email", "mail bounce", "DMARC failing", "DKIM invalid".
 license: MIT
 metadata:
-  author: tomkat-cr
-  version: "1.0"
+  author: Carlos Ramirez @tomkat-cr
+  version: "1.0.0"
 ---
 
 # Email DNS Audit
