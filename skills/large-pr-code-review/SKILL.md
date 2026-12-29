@@ -1,19 +1,21 @@
 ---
 name: large-pr-code-review
-description: Use when a developer needs to review a large AI-generated pull request (especially one touching many files) from its GitHub PR URL to understand what the app does now, what decisions the AI agent made and why, where it can break, what concrete proof shows it works, and whether they are ready to own the change in production.
-argument-hint: "<github-pr-url>"
+description: Use when a developer needs to review a large AI-generated pull request or merge request (especially one touching many files) from its GitHub PR URL or GitLab MR URL (gitlab.com or self-hosted) to understand what the app does now, what decisions the AI agent made and why, where it can break, what concrete proof shows it works, and whether they are ready to own the change in production.
+argument-hint: "<github-pr-or-gitlab-mr-url>"
 ---
 
 # Large PR Code Review
 
-Turn a large, multi-file AI-generated GitHub Pull Request into a clear, concise,
-"over coffee" Markdown report answering the five questions a developer needs
-before owning a change in production.
+Turn a large, multi-file AI-generated GitHub Pull Request or GitLab Merge Request
+into a clear, concise, "over coffee" Markdown report answering the five
+questions a developer needs before owning a change in production.
 
 Bundled resources — **READ the references before writing the report**:
-- `scripts/triage_pr.py` — stdlib Python pre-processor that fetches the PR via
-  `gh`, strips lockfile/generated noise, buckets diffs by risk, detects local
-  repo availability, and writes artifacts strictly outside the skill directory.
+- `scripts/triage_pr.py` — stdlib Python pre-processor that fetches the PR/MR
+  via `gh` (GitHub) or `glab` (GitLab, including `gitlab.com`, self-hosted
+  hosts, and nested subgroups), strips lockfile/generated noise, buckets diffs
+  by risk, detects local repo availability, and writes artifacts strictly
+  outside the skill directory.
 - `references/ai-pr-risk-checklist.md` — concrete AI-PR failure modes (Q3) and
   test-quality / false-confidence audit rules (Q4).
 - `references/report-template.md` — required 5-section Markdown layout,
@@ -42,8 +44,8 @@ Bundled resources — **READ the references before writing the report**:
    when high-impact AI decisions have no clear rationale in the PR or code.
    Always let the developer skip and proceed with `[Unconfirmed]` markers.
 7. **Read-only by default.** Never run destructive commands against local
-   databases/services, never modify PR code, and never post comments to GitHub
-   unless the user explicitly asks.
+   databases/services, never modify PR/MR code, and never post comments to
+   GitHub or GitLab unless the user explicitly asks.
 
 ## Workflow
 
@@ -54,14 +56,17 @@ Bundled resources — **READ the references before writing the report**:
    (omit `--output-dir` so it writes to a fresh OS temp directory, or pass a
    path strictly outside the skill directory):
    ```bash
-   python3 -B <skill-dir>/scripts/triage_pr.py "<GITHUB_PR_URL>"
+   python3 -B <skill-dir>/scripts/triage_pr.py "<PR_OR_MR_URL>"
    ```
-   - If `gh` is missing or unauthenticated, report the exact error clearly
-     (e.g. run `gh auth login`) and stop.
-   - If the PR URL is not a GitHub PR URL, tell the user v1 supports GitHub PR
-     URLs via `gh` and stop.
+   - If `gh` (for GitHub) or `glab` (for GitLab) is missing or unauthenticated,
+     report the exact error clearly (e.g., run `gh auth login`,
+     `glab auth login`, or `glab auth login --hostname <host>` for self-hosted
+     GitLab) and stop.
+   - If the URL is neither a GitHub PR URL (`.../pull/<n>`) nor a GitLab MR URL
+     (`.../-/merge_requests/<iid>`), tell the user this skill supports GitHub
+     PR URLs via `gh` and GitLab MR URLs via `glab`, and stop.
 3. Read `<output_dir>/triage_summary.md` (and `<output_dir>/triage.json` for
-   PR body, commits, comments, reviews, and CI check details).
+   PR/MR body, commits, comments, reviews, and CI check/pipeline details).
 
 ### Step 2 — Targeted Inspection (Pass 2)
 
@@ -73,7 +78,8 @@ Bundled resources — **READ the references before writing the report**:
    - `<output_dir>/diffs/tests.diff` (tests, fixtures, mocks)
    - If any file hunk has a `# [TRUNCATED: ...]` marker and is high-risk, read
      the full file from the local repo (if `local_repo.matched` is `true`) or
-     inspect that specific file with `gh pr diff`.
+     inspect that specific file with `gh pr diff` (GitHub) or `glab mr diff`
+     (GitLab).
 3. When `local_repo.matched` is `true`, read surrounding callers/models in the
    local checkout for high-risk areas (auth, DB writes, shared state) rather
    than guessing from isolated hunks.

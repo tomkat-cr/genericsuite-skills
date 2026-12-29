@@ -30,7 +30,7 @@
     },
     {
       "name": "gs-app-sdlc-suite",
-      "description": "General SDLC (software development lifecycle) suite — developer-readiness checks for shipping an app, including a coffee-talk code review of large AI-generated pull requests",
+      "description": "General SDLC (software development lifecycle) suite — developer-readiness checks for shipping an app, including a coffee-talk code review of large AI-generated GitHub pull requests and GitLab merge requests",
       "source": "./",
       "strict": false,
       "skills": [

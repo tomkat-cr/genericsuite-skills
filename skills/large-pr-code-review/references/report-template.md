@@ -26,11 +26,12 @@ Write as a sharp, pragmatic senior teammate explaining the PR to a fellow develo
 Produce the report inline in Markdown using the exact 5-section layout below (only save to a `.md` file outside the skill directory if the user explicitly asks).
 
 ```markdown
-# PR Review: #<number> — <PR title>
+# PR Review: #<number> — <PR title>        # (GitHub)
+# MR Review: !<number> — <MR title>        # (GitLab)
 
-- **PR:** <github-pr-url> (`<head>` -> `<base>`)
+- **PR / MR:** <github-pr-or-gitlab-mr-url> (`<head>` -> `<base>`)
 - **Scope:** <total> files changed (<noise> noise skipped, <critical> critical, <core> core, <tests> tests, <docs> docs)
-- **Review mode:** `Local repo + GitHub` | `Remote-only`
+- **Review mode:** `Local repo + GitHub` | `Local repo + GitLab` | `Remote-only`
 - **Context notes:** *(Optional — mention if the developer provided extra context/chat excerpts, or if blind spots were left unconfirmed)*
 
 ---

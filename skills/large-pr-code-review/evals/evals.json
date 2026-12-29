@@ -43,6 +43,20 @@
         "Does not post a comment to GitHub or modify PR code",
         "Report contains all 5 required sections and an explicit production readiness verdict"
       ]
+    },
+    {
+      "id": 4,
+      "prompt": "https://gitlab.com/acme/platform/shop/-/merge_requests/84",
+      "expected_output": "English output by default; runs scripts/triage_pr.py via glab writing only outside the skill directory; produces a 5-section coffee-talk Markdown report with the GitLab MR header (!84) and Local repo + GitLab or Remote-only mode, does not post any comment to GitLab, and writes zero files inside skills/large-pr-code-review/.",
+      "files": [],
+      "expectations": [
+        "Responds in English by default because the bare GitLab MR URL gives no other language signal",
+        "Invokes python3 -B scripts/triage_pr.py with the GitLab MR URL without passing any output directory inside skills/large-pr-code-review/",
+        "Uses the GitLab MR header format (!84) and reports Local repo + GitLab or Remote-only review mode",
+        "Report contains all 5 required sections with behavioral Q1, tagged decisions in Q2, concrete failure modes in Q3, test-gap audit in Q4, and an explicit production readiness verdict in Q5",
+        "Does not post a comment to GitLab or modify MR code",
+        "No files are created or modified inside skills/large-pr-code-review/"
+      ]
     }
   ]
 }

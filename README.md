@@ -56,14 +56,15 @@ Works on any stack (Flutter, Kotlin, Swift, React Native, web, backend), with fa
 
 ## The App-SDLC Suite (`gs-app-sdlc-suite`)
 
-Developer-readiness checks for shipping an app, including a coffee-talk code review of large AI-generated pull requests.
+Developer-readiness checks for shipping an app, including a coffee-talk code review of large AI-generated GitHub pull requests and GitLab merge requests.
 
 | Skill | Purpose |
 |---|---|
-| `large-pr-code-review` | Reviews large AI-generated GitHub pull requests via stdlib PR triage + risk checklist, producing a 5-section coffee-talk Markdown report on behavior, AI decisions, failure modes, runnable proof, and production readiness |
+| `large-pr-code-review` | Reviews large AI-generated GitHub pull requests and GitLab merge requests via stdlib PR/MR triage + risk checklist, producing a 5-section coffee-talk Markdown report on behavior, AI decisions, failure modes, runnable proof, and production readiness |
 
 ```
 /large-pr-code-review https://github.com/tomkat-cr/genericsuite-skills/pull/1
+/large-pr-code-review https://gitlab.com/my-org/my-project/-/merge_requests/42
 ```
 
 > Output is an report with an analysis of the pull request and a checklist of what to fix to make it production-ready, answering the following questions:
