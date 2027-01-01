@@ -1,0 +1,24 @@
+{
+  "number": 210,
+  "title": "Add promo code rate limiting and expiration check",
+  "body": "Enforces promo code expiration timestamps and adds a per-user redemption rate limit to prevent brute-force coupon guessing.",
+  "author": { "login": "dev-team" },
+  "baseRefName": "main",
+  "headRefName": "feat/promo-limits",
+  "headRefOid": "c3d4e5f60718293a4b5c6d7e8f90123456789012",
+  "additions": 13,
+  "deletions": 1,
+  "changedFiles": 2,
+  "commits": [
+    { "messageHeadline": "feat: enforce promo code expiration and rate limit" }
+  ],
+  "files": [
+    { "path": "src/services/promoCodes.ts", "additions": 5, "deletions": 1 },
+    { "path": "tests/promoCodes.test.ts", "additions": 8, "deletions": 0 }
+  ],
+  "comments": [],
+  "reviews": [],
+  "statusCheckRollup": [
+    { "name": "ci/test", "status": "COMPLETED", "conclusion": "SUCCESS" }
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "iid": 84,
+  "title": "Add webhook retry worker and CI deploy job",
+  "description": "Adds a retry worker for failed billing webhooks and a GitLab CI job to deploy the worker container.",
+  "author": { "username": "platform-dev" },
+  "target_branch": "main",
+  "source_branch": "feat/webhook-retry",
+  "diff_refs": {
+    "head_sha": "d4e5f60718293a4b5c6d7e8f9012345678901234"
+  },
+  "head_pipeline": {
+    "status": "success",
+    "web_url": "https://gitlab.com/acme/platform/shop/-/pipelines/501"
+  }
+}

@@ -6,7 +6,7 @@
   },
   "metadata": {
     "description": "GenericSuite skills",
-    "version": "1.2.0"
+    "version": "1.2.1"
   },
   "plugins": [
     {
@@ -29,12 +29,23 @@
       ]
     },
     {
-      "name": "gs-app-delivery-suite",
-      "description": "GenericSuite app-delivery suite — release-readiness checks for shipping an app, starting with privacy policy alignment against the code's actual data collection, AI providers and store requirements",
+      "name": "gs-app-sdlc-suite",
+      "description": "General SDLC (software development lifecycle) suite — developer-readiness checks for shipping an app, including a coffee-talk code review of large AI-generated GitHub pull requests and GitLab merge requests",
       "source": "./",
       "strict": false,
       "skills": [
-        "./skills/privacy-policy-checker"
+        "./skills/large-pr-code-review"
+      ]
+    },
+    {
+      "name": "gs-app-delivery-suite",
+      "description": "GenericSuite app-delivery suite — release-readiness checks for shipping an app, including privacy policy alignment, App Store / Google Play publication review, and a DNS audit of the email domain",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/privacy-policy-checker",
+        "./skills/store-publication-review",
+        "./skills/email-dns-audit"
       ]
     },
     {

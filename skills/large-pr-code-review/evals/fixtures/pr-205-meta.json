@@ -1,0 +1,28 @@
+{
+  "number": 205,
+  "title": "Add order status lookup endpoint",
+  "body": "Adds GET /api/orders/:id/status so the frontend can poll shipment tracking without loading full order line items. Uses existing auth middleware to enforce owner-only access and includes real integration tests against the test database.",
+  "author": { "login": "dev-team" },
+  "baseRefName": "main",
+  "headRefName": "feat/order-status-endpoint",
+  "headRefOid": "b2c3d4e5f60718293a4b5c6d7e8f901234567890",
+  "additions": 22,
+  "deletions": 0,
+  "changedFiles": 3,
+  "commits": [
+    {
+      "messageHeadline": "feat: add lightweight order status endpoint with ownership check",
+      "messageBody": "Avoids fetching full line items on every polling interval."
+    }
+  ],
+  "files": [
+    { "path": "src/routes/orderStatus.ts", "additions": 10, "deletions": 0 },
+    { "path": "tests/orderStatus.integration.test.ts", "additions": 9, "deletions": 0 },
+    { "path": "docs/api-orders.md", "additions": 3, "deletions": 0 }
+  ],
+  "comments": [],
+  "reviews": [],
+  "statusCheckRollup": [
+    { "name": "ci/integration", "status": "COMPLETED", "conclusion": "SUCCESS" }
+  ]
+}

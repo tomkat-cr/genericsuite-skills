@@ -37,6 +37,9 @@ Each skill directory contains:
 | `skills/privacy-policy-checker/` | Checks an app's privacy policy against what the code actually collects (data inventory sweep, AI/third-party providers, store + GDPR/CCPA/COPPA requirements) and reports gaps with patch-ready clause text |
 | `skills/python-fastapi-code-builder/` | Generates custom GenericSuite FastAPI routers + abstraction-layer model modules |
 | `skills/skill-creator/` | Meta-skill for creating, testing, evaluating, and improving other skills |
+| `skills/email-dns-audit/` | Audits email DNS records (NS delegation, MX, SPF, DKIM, DMARC) across public DNS or AWS Route 53 hosted zones, plus non-destructive SMTP probes (detecting truncated MX/SPF, split DKIM TXT records, BIND `\;` DMARC escapes, and cPanel/Exim `550 Sender verify failed`) |
+| `skills/large-pr-code-review/` | Reviews large AI-generated GitHub pull requests and GitLab merge requests via stdlib PR/MR triage + risk checklist, producing a 5-section coffee-talk Markdown report on behavior, AI decisions, failure modes, runnable proof, and production readiness |
+| `skills/store-publication-review/` | Reviews an app before submitting it for review and delivery a report detailing what blocks publication, what poses a rejection risk, and what is already good, along with the specific fix for each item (file, line, text, or console step) |
 
 ## Development Workflow
 

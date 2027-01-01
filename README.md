@@ -31,6 +31,8 @@ Release-readiness checks for an app that is about to ship.
 | Skill | Purpose |
 |---|---|
 | `privacy-policy-checker` | Compares the privacy policy against what the code actually does — data inventory sweep, AI/third-party providers, Play Data Safety + Apple Nutrition Labels + ATT, GDPR/CCPA/COPPA — and reports gaps with ready-to-paste clause text |
+| `store-publication-review` | Reviews an app before submitting it for review and delivery a report detailing what blocks publication, what poses a rejection risk, and what is already good, along with the specific fix for each item (file, line, text, or console step) |
+| `email-dns-audit` | Audits email DNS records (NS delegation, MX, SPF, DKIM, DMARC) across public DNS or AWS Route 53 hosted zones, plus non-destructive SMTP probes (detecting truncated MX/SPF, split DKIM TXT records, BIND `\;` DMARC escapes, and cPanel/Exim `550 Sender verify failed`) |
 
 Works on any stack (Flutter, Kotlin, Swift, React Native, web, backend), with fast paths for GenericSuite apps. It produces an alignment matrix with one row per data item — including the aligned ones — so "checked and fine" is distinguishable from "not checked".
 
@@ -39,6 +41,38 @@ Works on any stack (Flutter, Kotlin, Swift, React Native, web, backend), with fa
 ```
 
 > Output is an engineering artifact for counsel to review, not legal advice.
+
+```
+/store-publication-review ./my-app
+```
+
+> Output is a report with a checklist of what to fix to make the app publication-ready.
+
+```
+/email-dns-audit example.com
+```
+
+> Output is a report with a checklist of what to fix to make the email DNS records compliant.
+
+## The App-SDLC Suite (`gs-app-sdlc-suite`)
+
+Developer-readiness checks for shipping an app, including a coffee-talk code review of large AI-generated GitHub pull requests and GitLab merge requests.
+
+| Skill | Purpose |
+|---|---|
+| `large-pr-code-review` | Reviews large AI-generated GitHub pull requests and GitLab merge requests via stdlib PR/MR triage + risk checklist, producing a 5-section coffee-talk Markdown report on behavior, AI decisions, failure modes, runnable proof, and production readiness |
+
+```
+/large-pr-code-review https://github.com/tomkat-cr/genericsuite-skills/pull/1
+/large-pr-code-review https://gitlab.com/my-org/my-project/-/merge_requests/42
+```
+
+> Output is an report with an analysis of the pull request and a checklist of what to fix to make it production-ready, answering the following questions:
+1. What does the application do now that it didn't do before? (behavior, not a file list)
+2. What decisions did the AI ​​agent make and why? (new tables, migrations, dependencies)
+3. Where could it break? (double submissions, client-side data manipulation, concurrency)
+4. What test shows that it won't break? (evidence I can see or run, not "all tests pass")
+5. Am I ready to take responsibility for this change in production?
 
 ## Other plugin groups
 

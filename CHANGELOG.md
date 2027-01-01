@@ -17,6 +17,15 @@ This project adheres to [Semantic Versioning](http://semver.org/) and [Keep a Ch
 ### Security
 
 
+## [1.2.0] - 2026-12-29
+
+### Added
+- App-SDLC skill suite (`gs-app-sdlc-suite` plugin group) [MB-24].
+- `large-pr-code-review` — reviews large AI-generated GitHub pull requests [MB-24].
+- `store-publication-review` — reviews a mobile app before submitting it to App Store / Play Store, contributed by [Juan Camilo Villada](https://github.com/JuanCamCVillada) [GS-256] [GS-342] [GS-343].
+- `email-dns-audit` — audits email DNS records (NS delegation, MX, SPF, DKIM, DMARC) across public DNS or AWS Route 53 hosted zones [GS-216].
+
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

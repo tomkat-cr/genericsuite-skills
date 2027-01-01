@@ -1,0 +1,55 @@
+diff --git a/migrations/20261229_add_orders.sql b/migrations/20261229_add_orders.sql
+new file mode 100644
+--- /dev/null
++++ b/migrations/20261229_add_orders.sql
+@@ -0,0 +1,6 @@
++CREATE TABLE express_orders (
++  id UUID PRIMARY KEY,
++  user_id UUID NOT NULL,
++  total_cents INTEGER NOT NULL,
++  created_at TIMESTAMPTZ DEFAULT NOW()
++);
+diff --git a/package.json b/package.json
+--- a/package.json
++++ b/package.json
+@@ -10,6 +10,7 @@
+   "dependencies": {
+     "express": "^4.19.0",
++    "fast-money-calc": "^0.2.1"
+   }
+ }
+diff --git a/package-lock.json b/package-lock.json
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,3 +1,4 @@
+ {
+   "name": "shop",
++  "lockfileVersion": 3
+ }
+diff --git a/lib/payments/charge.ts b/lib/payments/charge.ts
+--- a/lib/payments/charge.ts
++++ b/lib/payments/charge.ts
+@@ -1,4 +1,12 @@
++export async function expressCheckout(req, res, db, stripe) {
++  const { userId, totalCents, cardToken } = req.body;
++  const charge = await stripe.charges.create({ amount: totalCents, source: cardToken });
++  await db.query(
++    "INSERT INTO express_orders (id, user_id, total_cents) VALUES ($1, $2, $3)",
++    [charge.id, userId, totalCents]
++  );
++  return res.status(200).json({ ok: true, chargeId: charge.id });
++}
+diff --git a/tests/charge.spec.ts b/tests/charge.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/charge.spec.ts
+@@ -0,0 +1,8 @@
++import { expressCheckout } from "../lib/payments/charge";
++
++test("returns 200 on express checkout", async () => {
++  const db = { query: jest.fn().mockResolvedValue({}) };
++  const stripe = { charges: { create: jest.fn().mockResolvedValue({ id: "ch_1" }) } };
++  const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
++  await expressCheckout({ body: { userId: "u1", totalCents: 100, cardToken: "tok" } }, res, db, stripe);
++  expect(res.status).toHaveBeenCalledWith(200);
++});

@@ -1,0 +1,25 @@
+diff --git a/src/services/promoCodes.ts b/src/services/promoCodes.ts
+--- a/src/services/promoCodes.ts
++++ b/src/services/promoCodes.ts
+@@ -1,4 +1,11 @@
+ export async function redeemPromo(code: string, userId: string, repo, now = new Date()) {
+-  return repo.findByCode(code);
++  const promo = await repo.findByCode(code);
++  if (!promo || (promo.expiresAt && promo.expiresAt <= now)) {
++    throw new Error("Promo code expired or invalid");
++  }
++  return repo.markRedeemed(promo.id, userId);
+ }
+diff --git a/tests/promoCodes.test.ts b/tests/promoCodes.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/promoCodes.test.ts
+@@ -0,0 +1,8 @@
++test("rejects expired promo code", async () => {
++  const repo = {
++    findByCode: async () => ({ id: "p1", expiresAt: new Date("2020-01-01") }),
++    markRedeemed: jest.fn(),
++  };
++  await expect(redeemPromo("OLD10", "u1", repo, new Date("2026-12-29"))).rejects.toThrow("expired");
++  expect(repo.markRedeemed).not.toHaveBeenCalled();
++});

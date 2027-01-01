@@ -1,0 +1,37 @@
+diff --git a/src/routes/orderStatus.ts b/src/routes/orderStatus.ts
+new file mode 100644
+--- /dev/null
++++ b/src/routes/orderStatus.ts
+@@ -0,0 +1,14 @@
++export async function getOrderStatus(req, res, db) {
++  const order = await db.orders.findFirst({
++    where: { id: req.params.id, userId: req.user.id },
++    select: { id: true, status: true, updatedAt: true },
++  });
++  if (!order) {
++    return res.status(404).json({ error: "Order not found" });
++  }
++  return res.status(200).json(order);
++}
+diff --git a/tests/orderStatus.integration.test.ts b/tests/orderStatus.integration.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/orderStatus.integration.test.ts
+@@ -0,0 +1,12 @@
++test("returns status for owner and 404 for another user", async () => {
++  const order = await seedOrder({ userId: "owner-1", status: "shipped" });
++  const ownRes = await request(app).get(`/api/orders/${order.id}/status`).set("x-user", "owner-1");
++  expect(ownRes.status).toBe(200);
++  expect(ownRes.body.status).toBe("shipped");
++
++  const otherRes = await request(app).get(`/api/orders/${order.id}/status`).set("x-user", "other-2");
++  expect(otherRes.status).toBe(404);
++});
+diff --git a/docs/api-orders.md b/docs/api-orders.md
+--- a/docs/api-orders.md
++++ b/docs/api-orders.md
+@@ -1,2 +1,5 @@
+ # Orders API
++
++## GET /api/orders/:id/status
++Returns `{ id, status, updatedAt }` for the authenticated owner.
