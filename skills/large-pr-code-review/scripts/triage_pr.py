@@ -42,6 +42,7 @@ GH_VIEW_FIELDS = ",".join(
         "baseRefName",
         "headRefName",
         "headRefOid",
+        "isCrossRepository",
         "commits",
         "files",
         "comments",
@@ -108,11 +109,37 @@ ALWAYS_NOISE_DIR_PARTS = {
     ".pytest_cache",
 }
 
-BUILD_ARTIFACT_DIR_PARTS = {
+GENERATED_OUTPUT_DIR_PARTS = {
     "dist",
-    "build",
     "coverage",
 }
+
+GENERATED_BUILD_SUBDIRS = {
+    "static",
+    "chunks",
+    "assets",
+}
+
+COMPILED_BUILD_SUFFIXES = (
+    ".map",
+    ".d.ts",
+    ".lcov",
+    ".info",
+    ".pyc",
+    ".pyo",
+    ".class",
+    ".o",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".wasm",
+    ".tsbuildinfo",
+)
+
+HASHED_ASSET_RE = re.compile(
+    r"[.-][0-9a-f]{8,}\.(?:js|mjs|cjs|css|html|json)$",
+    re.IGNORECASE,
+)
 
 BUILD_ARTIFACT_SUFFIXES = (
     ".js",
@@ -423,10 +450,21 @@ def classify_file(path: str) -> str:
         return "noise"
     if any(lower.endswith(suffix) for suffix in NOISE_SUFFIXES):
         return "noise"
-    if any(p in BUILD_ARTIFACT_DIR_PARTS for p in dir_parts) and any(
+    if any(p in GENERATED_OUTPUT_DIR_PARTS for p in dir_parts) and any(
         lower.endswith(suffix) for suffix in BUILD_ARTIFACT_SUFFIXES
     ):
         return "noise"
+    if "build" in dir_parts:
+        build_idx = dir_parts.index("build")
+        sub_dirs_after_build = dir_parts[build_idx + 1 :]
+        if any(lower.endswith(suffix) for suffix in COMPILED_BUILD_SUFFIXES):
+            return "noise"
+        if HASHED_ASSET_RE.search(name):
+            return "noise"
+        if any(sd in GENERATED_BUILD_SUBDIRS for sd in sub_dirs_after_build) and any(
+            lower.endswith(suffix) for suffix in BUILD_ARTIFACT_SUFFIXES
+        ):
+            return "noise"
 
     if TEST_PATH_RE.search(normalized):
         return "tests"
@@ -597,6 +635,9 @@ def detect_signals(
 
     if diff_fallback and (diff_fallback.get("incomplete") or diff_fallback.get("omitted_files")):
         signals.append("diff_incomplete")
+
+    if bool(pr_meta.get("isCrossRepository") or pr_meta.get("is_fork")):
+        signals.append("from_fork")
 
     return signals
 
@@ -884,19 +925,105 @@ def _build_github_api_unified_diff(
     return unified, files, omitted_files
 
 
-def _try_local_git_diff(
-    search_path: Path, base_ref: str, head_ref: str, head_oid: str = ""
-) -> str | None:
-    """Attempt to generate a unified diff from a matching local git checkout."""
-    candidates: list[tuple[str, str]] = []
-    if base_ref and head_oid:
-        candidates.append((f"origin/{base_ref}", head_oid))
-        candidates.append((base_ref, head_oid))
-    if base_ref and head_ref:
-        candidates.append((f"origin/{base_ref}", f"origin/{head_ref}"))
-        candidates.append((base_ref, head_ref))
+def _parse_files_from_unified_diff(raw_diff: str) -> list[dict[str, Any]]:
+    """Reconstruct file list with per-file additions/deletions/status from a unified diff."""
+    if not raw_diff.strip():
+        return []
 
-    for base_spec, head_spec in candidates:
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    for line in raw_diff.splitlines():
+        if line.startswith("diff --git "):
+            if current:
+                chunks.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        chunks.append(current)
+
+    files: list[dict[str, Any]] = []
+    for chunk in chunks:
+        if not chunk or not chunk[0].startswith("diff --git "):
+            continue
+        file_path = _extract_diff_path(chunk[0], chunk)
+        add_count = 0
+        del_count = 0
+        is_added = False
+        is_removed = False
+        is_renamed = False
+        for line in chunk[1:12]:
+            if line == "--- /dev/null":
+                is_added = True
+            elif line == "+++ /dev/null":
+                is_removed = True
+            elif line.startswith("rename to "):
+                is_renamed = True
+        for line in chunk[1:]:
+            if line.startswith("+") and not line.startswith("+++ "):
+                add_count += 1
+            elif line.startswith("-") and not line.startswith("--- "):
+                del_count += 1
+
+        if is_added:
+            status = "added"
+        elif is_removed:
+            status = "removed"
+        elif is_renamed:
+            status = "renamed"
+        else:
+            status = "modified"
+
+        files.append(
+            {
+                "path": file_path,
+                "additions": add_count,
+                "deletions": del_count,
+                "status": status,
+            }
+        )
+    return files
+
+
+def _try_local_git_diff(
+    search_path: Path,
+    base_ref: str,
+    head_ref: str,
+    head_oid: str = "",
+    owner: str = "",
+    repo: str = "",
+    host: str = "github.com",
+    project_path: str | None = None,
+) -> tuple[str, bool] | None:
+    """Attempt to generate a unified diff from a verified matching local git checkout.
+
+    Returns (diff_text, used_exact_commit) or None if the local directory is not a
+    matching clone or no diff could be produced.
+    """
+    try:
+        remotes = subprocess.run(
+            ["git", "-C", str(search_path), "remote", "-v"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None
+
+    if remotes.returncode != 0 or not _remote_matches(
+        remotes.stdout, owner, repo, host=host, project_path=project_path
+    ):
+        return None
+
+    candidates: list[tuple[str, str, bool]] = []
+    if base_ref and head_oid:
+        candidates.append((f"origin/{base_ref}", head_oid, True))
+        candidates.append((base_ref, head_oid, True))
+    if base_ref and head_ref:
+        candidates.append((f"origin/{base_ref}", f"origin/{head_ref}", False))
+        candidates.append((base_ref, head_ref, False))
+
+    for base_spec, head_spec, used_exact_commit in candidates:
         try:
             proc = subprocess.run(
                 ["git", "-C", str(search_path), "diff", f"{base_spec}...{head_spec}"],
@@ -907,7 +1034,7 @@ def _try_local_git_diff(
         except FileNotFoundError:
             return None
         if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout
+            return proc.stdout, used_exact_commit
     return None
 
 
@@ -924,17 +1051,39 @@ def _fetch_github_pr(
         "omitted_files": [],
         "incomplete": False,
     }
+    owner = parsed["owner"]
+    repo = parsed["repo"]
+    number = parsed["number"]
     try:
         raw_diff = _run_gh(["pr", "diff", canonical_url])
+        changed_total = int(pr_meta.get("changedFiles") or 0)
+        received_files = pr_meta.get("files") or []
+        if changed_total > len(received_files):
+            try:
+                api_raw = _run_gh(
+                    ["api", f"repos/{owner}/{repo}/pulls/{number}/files", "--paginate"]
+                )
+                api_files = _parse_json_stream(api_raw)
+                _, normalized_files, _ = _build_github_api_unified_diff(api_files)
+                if len(normalized_files) > len(received_files):
+                    pr_meta["files"] = normalized_files
+            except RuntimeError:
+                diff_files = _parse_files_from_unified_diff(raw_diff)
+                if len(diff_files) > len(received_files):
+                    pr_meta["files"] = diff_files
+
+            if changed_total > len(pr_meta.get("files") or []):
+                diff_fallback["incomplete"] = True
+                diff_fallback["reason"] = (
+                    f"Incomplete file list: retrieved {len(pr_meta.get('files') or [])} "
+                    f"of {changed_total} changed files"
+                )
         return pr_meta, raw_diff, diff_fallback
     except RuntimeError as exc:
         err_msg = str(exc)
         if not DIFF_TOO_LARGE_RE.search(err_msg):
             raise
 
-        owner = parsed["owner"]
-        repo = parsed["repo"]
-        number = parsed["number"]
         try:
             api_raw = _run_gh(
                 ["api", f"repos/{owner}/{repo}/pulls/{number}/files", "--paginate"]
@@ -954,41 +1103,48 @@ def _fetch_github_pr(
                 }
             )
             return pr_meta, raw_diff, diff_fallback
-        except RuntimeError:
+        except RuntimeError as api_exc:
             if search_path is not None:
-                local_diff = _try_local_git_diff(
+                local_result = _try_local_git_diff(
                     search_path,
                     pr_meta.get("baseRefName", ""),
                     pr_meta.get("headRefName", ""),
                     pr_meta.get("headRefOid", ""),
+                    owner=owner,
+                    repo=repo,
+                    host=parsed["host"],
+                    project_path=parsed["project_path"],
                 )
-                if local_diff is not None:
+                if local_result is not None:
+                    local_diff, used_exact_commit = local_result
+                    local_files = _parse_files_from_unified_diff(local_diff)
+                    if local_files:
+                        pr_meta["files"] = local_files
+                    changed_total = int(pr_meta.get("changedFiles") or len(local_files))
                     diff_fallback.update(
                         {
                             "used": True,
                             "strategy": "local_git_diff",
                             "reason": err_msg,
                             "omitted_files": [],
-                            "incomplete": False,
+                            "incomplete": (not used_exact_commit)
+                            or (changed_total > len(local_files)),
                         }
                     )
                     return pr_meta, local_diff, diff_fallback
-            raise
+            raise RuntimeError(
+                f"{err_msg} (paginated files API fallback failed: {api_exc})"
+            ) from api_exc
 
 
-def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
-    host = parsed["host"]
-    has_port = _strip_port(host) != host.lower()
-    api_prefix = ["api"] if has_port else ["api", "--hostname", host]
-    encoded_path = quote(parsed["project_path"], safe="")
-    iid = parsed["number"]
-    base_ep = f"projects/{encoded_path}/merge_requests/{iid}"
-
-    mr_raw = _run_glab([*api_prefix, base_ep], host=host)
-    mr_meta = json.loads(mr_raw)
-
-    diffs_raw = _run_glab([*api_prefix, f"{base_ep}/diffs", "--paginate"], host=host)
-    diff_entries = _parse_json_stream(diffs_raw)
+def _normalize_gitlab_mr(
+    mr_meta: dict[str, Any],
+    diff_entries: list[dict[str, Any]],
+    commits: list[dict[str, Any]],
+    comments: list[dict[str, Any]],
+    iid: int,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Normalize GitLab MR metadata and `/diffs` entries into the shared triage shape."""
     raw_diff, files, total_add, total_del = _build_gitlab_unified_diff(diff_entries)
     omitted_files = [
         (e.get("new_path") or e.get("old_path") or "unknown")
@@ -1005,6 +1161,64 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str, dict[
         "omitted_files": omitted_files,
         "incomplete": bool(omitted_files),
     }
+
+    status_checks: list[dict[str, Any]] = []
+    head_pipeline = mr_meta.get("head_pipeline") or mr_meta.get("pipeline")
+    if isinstance(head_pipeline, dict):
+        p_status = (head_pipeline.get("status") or "").lower()
+        conclusion = "FAILURE" if p_status in {"failed", "canceled"} else p_status.upper()
+        status_checks.append(
+            {
+                "name": "gitlab-pipeline",
+                "status": p_status.upper(),
+                "conclusion": conclusion,
+                "url": head_pipeline.get("web_url", ""),
+            }
+        )
+
+    diff_refs = mr_meta.get("diff_refs") or {}
+    head_sha = diff_refs.get("head_sha") or mr_meta.get("sha") or ""
+    source_project_id = mr_meta.get("source_project_id")
+    target_project_id = mr_meta.get("target_project_id")
+    is_fork = (
+        source_project_id is not None
+        and target_project_id is not None
+        and source_project_id != target_project_id
+    )
+    normalized_meta = {
+        "number": mr_meta.get("iid", iid),
+        "title": mr_meta.get("title", ""),
+        "body": mr_meta.get("description") or "",
+        "author": {"login": (mr_meta.get("author") or {}).get("username", "")},
+        "baseRefName": mr_meta.get("target_branch", ""),
+        "headRefName": mr_meta.get("source_branch", ""),
+        "headRefOid": head_sha,
+        "isCrossRepository": is_fork,
+        "additions": total_add,
+        "deletions": total_del,
+        "changedFiles": len(files),
+        "commits": commits,
+        "files": files,
+        "comments": comments,
+        "reviews": [],
+        "statusCheckRollup": status_checks,
+    }
+    return normalized_meta, raw_diff, diff_fallback
+
+
+def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    host = parsed["host"]
+    has_port = _strip_port(host) != host.lower()
+    api_prefix = ["api"] if has_port else ["api", "--hostname", host]
+    encoded_path = quote(parsed["project_path"], safe="")
+    iid = parsed["number"]
+    base_ep = f"projects/{encoded_path}/merge_requests/{iid}"
+
+    mr_raw = _run_glab([*api_prefix, base_ep], host=host)
+    mr_meta = json.loads(mr_raw)
+
+    diffs_raw = _run_glab([*api_prefix, f"{base_ep}/diffs", "--paginate"], host=host)
+    diff_entries = _parse_json_stream(diffs_raw)
 
     commits_raw = _run_glab([*api_prefix, f"{base_ep}/commits", "--paginate"], host=host)
     raw_commits = _parse_json_stream(commits_raw)
@@ -1030,40 +1244,39 @@ def _fetch_gitlab_mr(parsed: dict[str, Any]) -> tuple[dict[str, Any], str, dict[
         if isinstance(n, dict) and not n.get("system")
     ]
 
-    status_checks: list[dict[str, Any]] = []
-    head_pipeline = mr_meta.get("head_pipeline") or mr_meta.get("pipeline")
-    if isinstance(head_pipeline, dict):
-        p_status = (head_pipeline.get("status") or "").lower()
-        conclusion = "FAILURE" if p_status in {"failed", "canceled"} else p_status.upper()
-        status_checks.append(
-            {
-                "name": "gitlab-pipeline",
-                "status": p_status.upper(),
-                "conclusion": conclusion,
-                "url": head_pipeline.get("web_url", ""),
-            }
+    return _normalize_gitlab_mr(mr_meta, diff_entries, commits, comments, iid=iid)
+
+
+def _load_offline_inputs(
+    parsed: dict[str, Any],
+    from_meta: Path,
+    from_diff: Path,
+) -> tuple[dict[str, Any], str, dict[str, Any]]:
+    """Load PR/MR metadata and diff from local fixture files without invoking gh/glab."""
+    meta_path = from_meta.expanduser().resolve()
+    diff_path = from_diff.expanduser().resolve()
+    if not meta_path.is_file():
+        raise ValueError(f"Metadata file not found: {from_meta}")
+    if not diff_path.is_file():
+        raise ValueError(f"Diff file not found: {from_diff}")
+
+    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    raw_diff_text = diff_path.read_text(encoding="utf-8")
+
+    if parsed["platform"] == "gitlab":
+        diff_entries = _parse_json_stream(raw_diff_text)
+        return _normalize_gitlab_mr(
+            raw_meta, diff_entries, commits=[], comments=[], iid=parsed["number"]
         )
 
-    diff_refs = mr_meta.get("diff_refs") or {}
-    head_sha = diff_refs.get("head_sha") or mr_meta.get("sha") or ""
-    normalized_meta = {
-        "number": mr_meta.get("iid", iid),
-        "title": mr_meta.get("title", ""),
-        "body": mr_meta.get("description") or "",
-        "author": {"login": (mr_meta.get("author") or {}).get("username", "")},
-        "baseRefName": mr_meta.get("target_branch", ""),
-        "headRefName": mr_meta.get("source_branch", ""),
-        "headRefOid": head_sha,
-        "additions": total_add,
-        "deletions": total_del,
-        "changedFiles": len(files),
-        "commits": commits,
-        "files": files,
-        "comments": comments,
-        "reviews": [],
-        "statusCheckRollup": status_checks,
+    diff_fallback: dict[str, Any] = {
+        "used": False,
+        "strategy": None,
+        "reason": None,
+        "omitted_files": [],
+        "incomplete": False,
     }
-    return normalized_meta, raw_diff, diff_fallback
+    return raw_meta, raw_diff_text, diff_fallback
 
 
 def render_triage_summary(triage: dict[str, Any]) -> str:
@@ -1142,8 +1355,13 @@ def run_triage(
     local_repo: Path | None = None,
     max_lines: int = 400,
     skill_root: Path = SKILL_ROOT,
+    from_meta: Path | None = None,
+    from_diff: Path | None = None,
 ) -> dict[str, str]:
-    """Fetch, classify, and materialize PR/MR triage artifacts outside the skill directory."""
+    """Fetch (or load offline), classify, and materialize PR/MR triage artifacts outside the skill directory."""
+    if (from_meta is None) != (from_diff is None):
+        raise ValueError("Both --from-meta and --from-diff must be provided together.")
+
     parsed = parse_review_url(pr_url)
     platform = parsed["platform"]
     host = parsed["host"]
@@ -1163,7 +1381,9 @@ def run_triage(
         resolved_out.mkdir(parents=True, exist_ok=True)
 
     search_path = local_repo if local_repo is not None else Path.cwd()
-    if platform == "gitlab":
+    if from_meta is not None and from_diff is not None:
+        pr_meta, raw_diff, diff_fallback = _load_offline_inputs(parsed, from_meta, from_diff)
+    elif platform == "gitlab":
         pr_meta, raw_diff, diff_fallback = _fetch_gitlab_mr(parsed)
     else:
         pr_meta, raw_diff, diff_fallback = _fetch_github_pr(parsed, search_path=search_path)
@@ -1225,6 +1445,7 @@ def run_triage(
             "baseRefName": pr_meta.get("baseRefName", ""),
             "headRefName": pr_meta.get("headRefName", ""),
             "headRefOid": pr_meta.get("headRefOid", ""),
+            "is_fork": bool(pr_meta.get("isCrossRepository") or pr_meta.get("is_fork")),
             "additions": pr_meta.get("additions", 0),
             "deletions": pr_meta.get("deletions", 0),
             "changedFiles": pr_meta.get("changedFiles", len(pr_meta.get("files") or [])),
@@ -1266,7 +1487,24 @@ def main(argv: list[str] | None = None) -> int:
             "outside the skill directory."
         )
     )
-    parser.add_argument("pr_url", help="GitHub pull request URL or GitLab merge request URL")
+    parser.add_argument(
+        "pr_url",
+        nargs="?",
+        default=None,
+        help="GitHub pull request URL or GitLab merge request URL (optional when using --from-meta/--from-diff)",
+    )
+    parser.add_argument(
+        "--from-meta",
+        type=Path,
+        default=None,
+        help="Offline mode: path to PR/MR metadata JSON fixture (requires --from-diff)",
+    )
+    parser.add_argument(
+        "--from-diff",
+        type=Path,
+        default=None,
+        help="Offline mode: path to unified diff or GitLab diffs JSON fixture (requires --from-meta)",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -1287,12 +1525,33 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    pr_url = args.pr_url
+    if not pr_url:
+        if args.from_meta is not None and args.from_diff is not None:
+            try:
+                raw_meta = json.loads(args.from_meta.expanduser().resolve().read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                print(f"ERROR: Failed to read --from-meta: {exc}", file=sys.stderr)
+                return 1
+            if "iid" in raw_meta and "number" not in raw_meta:
+                pr_url = f"https://gitlab.com/offline/repo/-/merge_requests/{raw_meta['iid']}"
+            else:
+                pr_url = f"https://github.com/offline/repo/pull/{raw_meta.get('number', 1)}"
+        else:
+            print(
+                "ERROR: pr_url is required unless both --from-meta and --from-diff are provided.",
+                file=sys.stderr,
+            )
+            return 1
+
     try:
         result = run_triage(
-            args.pr_url,
+            pr_url,
             output_dir=args.output_dir,
             local_repo=args.local_repo,
             max_lines=args.max_file_diff_lines,
+            from_meta=args.from_meta,
+            from_diff=args.from_diff,
         )
     except (ValueError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

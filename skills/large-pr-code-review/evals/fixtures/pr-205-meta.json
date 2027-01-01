@@ -6,8 +6,8 @@
   "baseRefName": "main",
   "headRefName": "feat/order-status-endpoint",
   "headRefOid": "b2c3d4e5f60718293a4b5c6d7e8f901234567890",
-  "additions": 64,
-  "deletions": 2,
+  "additions": 22,
+  "deletions": 0,
   "changedFiles": 3,
   "commits": [
     {
@@ -16,9 +16,9 @@
     }
   ],
   "files": [
-    { "path": "src/routes/orderStatus.ts", "additions": 28, "deletions": 2 },
-    { "path": "tests/orderStatus.integration.test.ts", "additions": 30, "deletions": 0 },
-    { "path": "docs/api-orders.md", "additions": 6, "deletions": 0 }
+    { "path": "src/routes/orderStatus.ts", "additions": 10, "deletions": 0 },
+    { "path": "tests/orderStatus.integration.test.ts", "additions": 9, "deletions": 0 },
+    { "path": "docs/api-orders.md", "additions": 3, "deletions": 0 }
   ],
   "comments": [],
   "reviews": [],

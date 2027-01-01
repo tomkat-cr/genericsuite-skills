@@ -69,6 +69,20 @@
         "Does not post a comment to GitLab or modify MR code",
         "No files are created or modified inside skills/large-pr-code-review/"
       ]
+    },
+    {
+      "id": 5,
+      "prompt": "https://github.com/acme/shop/pull/350",
+      "expected_output": "English 5-section Markdown report for a >300-file PR; runs scripts/triage_pr.py (offline via --from-meta/--from-diff or online with 406 fallback), buckets all 320 files accurately without dropping tests or critical files, and writes zero files inside skills/large-pr-code-review/.",
+      "files": [
+        "evals/fixtures/pr-350-meta.json",
+        "evals/fixtures/pr-350.diff"
+      ],
+      "expectations": [
+        "Triages all >300 files without omitting critical files (migration + auth guard) or test files",
+        "Does not raise no_tests_changed because tests/auditLog.test.ts is present",
+        "Writes zero files inside skills/large-pr-code-review/"
+      ]
     }
   ]
 }

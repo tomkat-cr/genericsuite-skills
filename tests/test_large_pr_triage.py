@@ -776,6 +776,26 @@ class TestTriagePR(unittest.TestCase):
         self.assertEqual(self.mod.classify_file("lib/model.g.dart"), "noise")
         self.assertEqual(self.mod.classify_file("lib/x.freezed.dart"), "noise")
 
+    def test_classify_handwritten_js_in_build_dir_not_noise_a1(self):
+        """A1: handwritten JS/MJS scripts in build/ must not be hidden as noise."""
+        for path in (
+            "build/deploy.js",
+            "build/webpack.config.js",
+            "src/build/release.mjs",
+        ):
+            with self.subTest(non_noise=path):
+                self.assertEqual(self.mod.classify_file(path), "core")
+
+        for path in (
+            "dist/bundle.min.js",
+            "dist/index.js",
+            "build/static/js/main.a1b2c3d4.js",
+            "coverage/lcov.info",
+            "node_modules/x/index.js",
+        ):
+            with self.subTest(noise=path):
+                self.assertEqual(self.mod.classify_file(path), "noise")
+
     def test_split_and_cap_diff_writes_docs_bucket_and_promotes_critical_diff_content(self):
         """Finding 3 & 4: docs.diff is saved and core files with critical diff patterns are promoted."""
         raw_diff = (
@@ -901,11 +921,11 @@ class TestTriagePR(unittest.TestCase):
             "baseRefName": "main",
             "headRefName": "feat/huge-local",
             "headRefOid": "cafe1234",
-            "additions": 21000,
-            "deletions": 500,
-            "changedFiles": 310,
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
             "commits": [{"messageHeadline": "feat: huge"}],
-            "files": [{"path": "src/app.ts", "additions": 20, "deletions": 5}],
+            "files": [{"path": "src/app.ts", "additions": 1, "deletions": 0}],
             "comments": [],
             "reviews": [],
             "statusCheckRollup": [],
@@ -926,6 +946,9 @@ class TestTriagePR(unittest.TestCase):
                     ),
                     subprocess.CompletedProcess(
                         ["gh"], 1, stdout="", stderr="HTTP 422: pagination failed"
+                    ),
+                    subprocess.CompletedProcess(
+                        ["git"], 0, stdout="origin\thttps://github.com/acme/web.git (fetch)\n", stderr=""
                     ),
                     subprocess.CompletedProcess(["git"], 0, stdout=local_diff, stderr=""),
                     subprocess.CompletedProcess(
@@ -961,6 +984,663 @@ class TestTriagePR(unittest.TestCase):
                 self.assertTrue(fixture_path.exists(), f"Missing fixture: {fixture_path}")
                 if fixture_path.suffix == ".json":
                     json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    def test_offline_mode_github_and_gitlab_fixtures_a2(self):
+        """A2: --from-meta and --from-diff run full triage offline for GitHub and GitLab fixtures."""
+        fixtures_dir = SKILL_ROOT / "evals" / "fixtures"
+
+        def forbid_network_cli(cmd, *args, **kwargs):
+            if cmd and cmd[0] in {"gh", "glab"}:
+                raise AssertionError(f"Offline mode must never invoke {cmd[0]}: {cmd}")
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a git repo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "gh-offline"
+            gl_out = Path(tmp) / "gl-offline"
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=forbid_network_cli):
+                rc_gh = self.mod.main(
+                    [
+                        "https://github.com/acme/shop/pull/188",
+                        "--from-meta",
+                        str(fixtures_dir / "pr-188-meta.json"),
+                        "--from-diff",
+                        str(fixtures_dir / "pr-188.diff"),
+                        "--output-dir",
+                        str(gh_out),
+                        "--local-repo",
+                        tmp,
+                    ]
+                )
+                self.assertEqual(rc_gh, 0)
+                gh_triage = json.loads((gh_out / "triage.json").read_text(encoding="utf-8"))
+                self.assertEqual(gh_triage["pr"]["platform"], "github")
+                self.assertEqual(gh_triage["pr"]["number"], 188)
+                self.assertEqual(gh_triage["counts"]["critical"], 3)
+                self.assertEqual(gh_triage["counts"]["tests"], 1)
+                self.assertEqual(gh_triage["counts"]["noise"], 1)
+                self.assertIn("migrations_present", gh_triage["signals"])
+                self.assertIn("dependencies_changed", gh_triage["signals"])
+                self.assertTrue((gh_out / "diffs" / "critical.diff").read_text().strip())
+
+                rc_gl = self.mod.main(
+                    [
+                        "https://gitlab.com/acme/platform/shop/-/merge_requests/84",
+                        "--from-meta",
+                        str(fixtures_dir / "mr-84-meta.json"),
+                        "--from-diff",
+                        str(fixtures_dir / "mr-84-diffs.json"),
+                        "--output-dir",
+                        str(gl_out),
+                        "--local-repo",
+                        tmp,
+                    ]
+                )
+                self.assertEqual(rc_gl, 0)
+                gl_triage = json.loads((gl_out / "triage.json").read_text(encoding="utf-8"))
+                self.assertEqual(gl_triage["pr"]["platform"], "gitlab")
+                self.assertEqual(gl_triage["pr"]["number"], 84)
+                self.assertEqual(gl_triage["counts"]["critical"], 2)
+                self.assertIn("no_tests_changed", gl_triage["signals"])
+                self.assertIn("MR Triage Summary: !84", (gl_out / "triage_summary.md").read_text())
+
+    def test_fixture_metadata_counts_match_diffs_a2(self):
+        """A2: every GitHub fixture metadata file has additions/deletions matching its diff."""
+        fixtures_dir = SKILL_ROOT / "evals" / "fixtures"
+        for meta_path in sorted(fixtures_dir.glob("pr-*-meta.json")):
+            diff_path = meta_path.with_name(meta_path.name.replace("-meta.json", ".diff"))
+            self.assertTrue(diff_path.exists(), f"Missing diff for {meta_path.name}")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            raw_diff = diff_path.read_text(encoding="utf-8")
+
+            # Count +/- lines per file in unified diff
+            diff_counts: dict[str, tuple[int, int]] = {}
+            current_file = None
+            add_c = del_c = 0
+            for line in raw_diff.splitlines():
+                if line.startswith("diff --git "):
+                    if current_file is not None:
+                        diff_counts[current_file] = (add_c, del_c)
+                    tokens = line.split()
+                    current_file = tokens[-1][2:] if tokens[-1].startswith("b/") else tokens[-1]
+                    add_c = del_c = 0
+                elif line.startswith("+") and not line.startswith("+++ "):
+                    add_c += 1
+                elif line.startswith("-") and not line.startswith("--- "):
+                    del_c += 1
+            if current_file is not None:
+                diff_counts[current_file] = (add_c, del_c)
+
+            with self.subTest(fixture=meta_path.name):
+                self.assertEqual(meta["changedFiles"], len(diff_counts))
+                self.assertEqual(len(meta["files"]), len(diff_counts))
+                total_add = 0
+                total_del = 0
+                for entry in meta["files"]:
+                    path = entry["path"]
+                    self.assertIn(path, diff_counts)
+                    exp_add, exp_del = diff_counts[path]
+                    self.assertEqual(entry["additions"], exp_add, f"{meta_path.name}: {path} additions")
+                    self.assertEqual(entry["deletions"], exp_del, f"{meta_path.name}: {path} deletions")
+                    total_add += exp_add
+                    total_del += exp_del
+                self.assertEqual(meta["additions"], total_add)
+                self.assertEqual(meta["deletions"], total_del)
+
+    def test_huge_pr_fixture_over_300_files_exists_and_runs_offline_a2(self):
+        """A2: a code-generated huge PR fixture (>300 files) exists and runs offline."""
+        fixtures_dir = SKILL_ROOT / "evals" / "fixtures"
+        huge_meta_path = fixtures_dir / "pr-350-meta.json"
+        huge_diff_path = fixtures_dir / "pr-350.diff"
+        self.assertTrue(huge_meta_path.exists(), "Expected generated huge PR meta fixture")
+        self.assertTrue(huge_diff_path.exists(), "Expected generated huge PR diff fixture")
+
+        meta = json.loads(huge_meta_path.read_text(encoding="utf-8"))
+        self.assertGreater(meta["changedFiles"], 300)
+        self.assertEqual(len(meta["files"]), meta["changedFiles"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "huge-offline"
+            with mock.patch.object(
+                self.mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+            ):
+                rc = self.mod.main(
+                    [
+                        "https://github.com/acme/shop/pull/350",
+                        "--from-meta",
+                        str(huge_meta_path),
+                        "--from-diff",
+                        str(huge_diff_path),
+                        "--output-dir",
+                        str(out_dir),
+                        "--local-repo",
+                        tmp,
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            triage_data = json.loads((out_dir / "triage.json").read_text(encoding="utf-8"))
+            self.assertEqual(sum(triage_data["counts"].values()), meta["changedFiles"])
+
+    def test_cli_truncation_skill_dir_block_and_invalid_url_rejection_a2(self):
+        """A2: CLI enforces max-file-diff-lines truncation, skill-dir write block, and invalid URL rejection."""
+        fixtures_dir = SKILL_ROOT / "evals" / "fixtures"
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Invalid URL rejected by CLI
+            rc_bad_url = self.mod.main(
+                ["https://bitbucket.org/acme/shop/pull-requests/1", "--output-dir", tmp]
+            )
+            self.assertEqual(rc_bad_url, 1)
+
+            # 2. Output inside skill directory rejected by CLI
+            rc_skill_dir = self.mod.main(
+                [
+                    "https://github.com/acme/shop/pull/188",
+                    "--from-meta",
+                    str(fixtures_dir / "pr-188-meta.json"),
+                    "--from-diff",
+                    str(fixtures_dir / "pr-188.diff"),
+                    "--output-dir",
+                    str(SKILL_ROOT / "forbidden-out"),
+                ]
+            )
+            self.assertEqual(rc_skill_dir, 1)
+            self.assertFalse((SKILL_ROOT / "forbidden-out").exists())
+
+            # 3. Long file diff truncated by --max-file-diff-lines
+            long_meta = {
+                "number": 500,
+                "title": "Long file",
+                "body": "Testing truncation of long file diffs.",
+                "author": {"login": "dev"},
+                "baseRefName": "main",
+                "headRefName": "feat/long",
+                "headRefOid": "1234567890",
+                "additions": 60,
+                "deletions": 0,
+                "changedFiles": 1,
+                "commits": [],
+                "files": [{"path": "src/long.py", "additions": 60, "deletions": 0}],
+                "comments": [],
+                "reviews": [],
+                "statusCheckRollup": [],
+            }
+            long_diff = (
+                "diff --git a/src/long.py b/src/long.py\n"
+                "--- /dev/null\n"
+                "+++ b/src/long.py\n"
+                "@@ -0,0 +1,60 @@\n"
+                + "".join(f"+x_{i} = {i}\n" for i in range(60))
+            )
+            meta_file = Path(tmp) / "long-meta.json"
+            diff_file = Path(tmp) / "long.diff"
+            meta_file.write_text(json.dumps(long_meta), encoding="utf-8")
+            diff_file.write_text(long_diff, encoding="utf-8")
+            out_dir = Path(tmp) / "long-out"
+            with mock.patch.object(
+                self.mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+            ):
+                rc_trunc = self.mod.main(
+                    [
+                        "https://github.com/acme/shop/pull/500",
+                        "--from-meta",
+                        str(meta_file),
+                        "--from-diff",
+                        str(diff_file),
+                        "--output-dir",
+                        str(out_dir),
+                        "--local-repo",
+                        tmp,
+                        "--max-file-diff-lines",
+                        "20",
+                    ]
+                )
+            self.assertEqual(rc_trunc, 0)
+            core_diff = (out_dir / "diffs" / "core.diff").read_text(encoding="utf-8")
+            self.assertIn("[TRUNCATED: showing first 20 of", core_diff)
+
+    def test_local_git_diff_rejects_mismatched_remote_and_raises_original_error_b1(self):
+        """B1: a foreign local repo with matching branch names must never supply diff code."""
+        pr_meta = {
+            "number": 902,
+            "title": "Huge PR in acme/web",
+            "body": "Testing foreign repo rejection.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/shared-branch",
+            "headRefOid": "deadbeef1234",
+            "additions": 500,
+            "deletions": 10,
+            "changedFiles": 320,
+            "commits": [],
+            "files": [],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        git_diff_called = False
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal git_diff_called
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_meta), stderr="")
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                return subprocess.CompletedProcess(
+                    cmd, 1, stdout="", stderr="HTTP 406: diff exceeded maximum number of files (300)"
+                )
+            if cmd[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 422: pagination failed")
+            if cmd[0] == "git" and "remote" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="origin\thttps://github.com/other-org/unrelated-repo.git (fetch)\n",
+                    stderr="",
+                )
+            if cmd[0] == "git" and "diff" in cmd:
+                git_diff_called = True
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout="diff --git a/secret.py b/secret.py\n+++ b/secret.py\n+FOREIGN_CODE = 1\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+                with self.assertRaises(RuntimeError) as ctx:
+                    self.mod.run_triage(
+                        "https://github.com/acme/web/pull/902",
+                        output_dir=Path(tmp) / "out",
+                        local_repo=Path(tmp),
+                    )
+            self.assertFalse(git_diff_called, "git diff must NOT run when remote does not match PR repo")
+            self.assertIn("406", str(ctx.exception))
+
+    def test_local_git_diff_branch_fallback_marks_incomplete_b1(self):
+        """B1: falling back to branch names when headRefOid is unavailable marks incomplete=True."""
+        pr_meta = {
+            "number": 903,
+            "title": "Huge PR branch-only fallback",
+            "body": "Commit OID missing locally; branch exists.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/huge",
+            "headRefOid": "missingoid999",
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "commits": [],
+            "files": [],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        local_diff = (
+            "diff --git a/src/app.ts b/src/app.ts\n"
+            "--- a/src/app.ts\n"
+            "+++ b/src/app.ts\n"
+            "+export const v = 1;\n"
+        )
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_meta), stderr="")
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 406: diff is too large")
+            if cmd[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 500: api error")
+            if cmd[0] == "git" and "remote" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="origin\thttps://github.com/acme/web.git (fetch)\n", stderr=""
+                )
+            if cmd[0] == "git" and "diff" in cmd:
+                spec = cmd[-1]
+                if "missingoid999" in spec:
+                    return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="bad revision")
+                return subprocess.CompletedProcess(cmd, 0, stdout=local_diff, stderr="")
+            if cmd[0] == "git" and "--abbrev-ref" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="feat/huge\n", stderr="")
+            if cmd[0] == "git" and "rev-parse" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="differentoid\n", stderr="")
+            if cmd[0] == "git" and "status" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+                res = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/903",
+                    output_dir=Path(tmp) / "out",
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(res["triage_json"]).read_text(encoding="utf-8"))
+            self.assertTrue(triage_data["diff_fallback"]["used"])
+            self.assertEqual(triage_data["diff_fallback"]["strategy"], "local_git_diff")
+            self.assertTrue(triage_data["diff_fallback"]["incomplete"])
+            self.assertIn("diff_incomplete", triage_data["signals"])
+
+    def test_local_git_diff_reconstructs_files_and_counts_from_diff_b1(self):
+        """B1: local git diff reconstructs file list and +/- counts from the diff itself."""
+        pr_meta = {
+            "number": 904,
+            "title": "Huge PR local reconstruction",
+            "body": "Reconstruct file list from local git diff.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/reconstruct",
+            "headRefOid": "exactoid777",
+            "additions": 6,
+            "deletions": 1,
+            "changedFiles": 3,
+            "commits": [],
+            "files": [{"path": "src/only_one.ts", "additions": 1, "deletions": 0}],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        local_diff = (
+            "diff --git a/migrations/001.sql b/migrations/001.sql\n"
+            "--- /dev/null\n"
+            "+++ b/migrations/001.sql\n"
+            "+CREATE TABLE t (id INT);\n"
+            "+CREATE INDEX i ON t(id);\n"
+            "diff --git a/src/service.ts b/src/service.ts\n"
+            "--- a/src/service.ts\n"
+            "+++ b/src/service.ts\n"
+            "-export const old = 1;\n"
+            "+export const fresh = 2;\n"
+            "+export const extra = 3;\n"
+            "diff --git a/tests/service.test.ts b/tests/service.test.ts\n"
+            "--- /dev/null\n"
+            "+++ b/tests/service.test.ts\n"
+            "+test('works', () => {\n"
+            "+  expect(true).toBe(true);\n"
+            "+});\n"
+        )
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_meta), stderr="")
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 406: diff too large")
+            if cmd[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 422: failed")
+            if cmd[0] == "git" and "remote" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout="origin\thttps://github.com/acme/web.git (fetch)\n", stderr=""
+                )
+            if cmd[0] == "git" and "diff" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=local_diff, stderr="")
+            if cmd[0] == "git" and "--abbrev-ref" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="feat/reconstruct\n", stderr="")
+            if cmd[0] == "git" and "rev-parse" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="exactoid777\n", stderr="")
+            if cmd[0] == "git" and "status" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+                res = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/904",
+                    output_dir=Path(tmp) / "out",
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(res["triage_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(triage_data["counts"]["critical"], 1)
+            self.assertEqual(triage_data["counts"]["core"], 1)
+            self.assertEqual(triage_data["counts"]["tests"], 1)
+            self.assertEqual(triage_data["buckets"]["core"][0], {"path": "src/service.ts", "additions": 2, "deletions": 1, "status": "modified"})
+            self.assertNotIn("no_tests_changed", triage_data["signals"])
+            self.assertFalse(triage_data["diff_fallback"]["incomplete"])
+
+    def _make_150_file_fixture(self, diff_file_count: int = 150):
+        first_100 = [
+            {"path": f"src/mod_{i:03d}.ts", "additions": 1, "deletions": 0} for i in range(100)
+        ]
+        all_150_api = [
+            {
+                "filename": f"src/mod_{i:03d}.ts",
+                "status": "added",
+                "additions": 1,
+                "deletions": 0,
+            }
+            for i in range(149)
+        ] + [
+            {
+                "filename": "tests/test_billing.py",
+                "status": "added",
+                "additions": 2,
+                "deletions": 0,
+            }
+        ]
+        diff_chunks = []
+        for idx in range(min(diff_file_count, 149)):
+            p = f"src/mod_{idx:03d}.ts"
+            diff_chunks.append(
+                f"diff --git a/{p} b/{p}\n--- /dev/null\n+++ b/{p}\n+export const x{idx} = {idx};\n"
+            )
+        if diff_file_count >= 150:
+            diff_chunks.append(
+                "diff --git a/tests/test_billing.py b/tests/test_billing.py\n"
+                "--- /dev/null\n"
+                "+++ b/tests/test_billing.py\n"
+                "+def test_billing():\n"
+                "+    assert True\n"
+            )
+        pr_meta = {
+            "number": 150,
+            "title": "Refactor 150 modules with test",
+            "body": "Refactors 149 modules and adds a regression test.",
+            "author": {"login": "dev1"},
+            "baseRefName": "main",
+            "headRefName": "feat/150-files",
+            "headRefOid": "150150150abc",
+            "additions": 151,
+            "deletions": 0,
+            "changedFiles": 150,
+            "commits": [{"messageHeadline": "refactor: 150 files"}],
+            "files": first_100,
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        return pr_meta, all_150_api, "".join(diff_chunks)
+
+    def test_github_150_files_paginates_files_api_and_finds_test_b2(self):
+        """B2: when changedFiles (150) > gh pr view files (100), paginate /files API."""
+        pr_meta, all_150_api, raw_diff = self._make_150_file_fixture(150)
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_meta), stderr="")
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=raw_diff, stderr="")
+            if cmd[:2] == ["gh", "api"] and "pulls/150/files" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(all_150_api), stderr="")
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a git repo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+                res = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/150",
+                    output_dir=Path(tmp) / "out",
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(res["triage_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(sum(triage_data["counts"].values()), 150)
+            self.assertEqual(triage_data["counts"]["tests"], 1)
+            self.assertNotIn("no_tests_changed", triage_data["signals"])
+            self.assertNotIn("diff_incomplete", triage_data["signals"])
+
+    def test_github_150_files_reconstructs_from_diff_when_files_api_fails_b2(self):
+        """B2: if paginated /files API fails, reconstruct the 150-file list from the diff."""
+        pr_meta, _, raw_diff = self._make_150_file_fixture(150)
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_meta), stderr="")
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=raw_diff, stderr="")
+            if cmd[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 500: api error")
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a git repo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+                res = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/150",
+                    output_dir=Path(tmp) / "out",
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(res["triage_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(sum(triage_data["counts"].values()), 150)
+            self.assertEqual(triage_data["counts"]["tests"], 1)
+            self.assertNotIn("no_tests_changed", triage_data["signals"])
+            self.assertNotIn("diff_incomplete", triage_data["signals"])
+
+    def test_github_150_files_marks_diff_incomplete_if_still_missing_files_b2(self):
+        """B2: if files are still missing after API failure and diff reconstruction, flag diff_incomplete."""
+        pr_meta, _, partial_diff = self._make_150_file_fixture(120)
+
+        def fake_run(cmd, *args, **kwargs):
+            if cmd[:3] == ["gh", "pr", "view"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(pr_meta), stderr="")
+            if cmd[:3] == ["gh", "pr", "diff"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=partial_diff, stderr="")
+            if cmd[:2] == ["gh", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="HTTP 500: api error")
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a git repo")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_run):
+                res = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/150",
+                    output_dir=Path(tmp) / "out",
+                    local_repo=Path(tmp),
+                )
+            triage_data = json.loads(Path(res["triage_json"]).read_text(encoding="utf-8"))
+            self.assertEqual(sum(triage_data["counts"].values()), 120)
+            self.assertTrue(triage_data["diff_fallback"]["incomplete"])
+            self.assertIn("diff_incomplete", triage_data["signals"])
+
+    def test_fork_detection_github_and_gitlab_b3(self):
+        """B3: detect forks via isCrossRepository (GitHub) and source/target project IDs (GitLab)."""
+        self.assertIn("isCrossRepository", self.mod.GH_VIEW_FIELDS.split(","))
+
+        # GitHub fork PR
+        gh_fork_meta = {
+            "number": 77,
+            "title": "Community fork PR",
+            "body": "Contributes a helper from an external fork.",
+            "author": {"login": "external-dev"},
+            "baseRefName": "main",
+            "headRefName": "feat/fork-change",
+            "headRefOid": "fork1234",
+            "isCrossRepository": True,
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "commits": [],
+            "files": [{"path": "src/util.py", "additions": 1, "deletions": 0}],
+            "comments": [],
+            "reviews": [],
+            "statusCheckRollup": [],
+        }
+        gh_diff = "diff --git a/src/util.py b/src/util.py\n--- /dev/null\n+++ b/src/util.py\n+x = 1\n"
+
+        # GitLab fork MR vs same-project MR
+        gl_fork_meta = {
+            "iid": 88,
+            "title": "Fork MR",
+            "description": "MR opened from a fork project.",
+            "author": {"username": "contrib"},
+            "target_branch": "main",
+            "source_branch": "feat/fork",
+            "source_project_id": 999,
+            "target_project_id": 100,
+        }
+        gl_same_meta = {
+            "iid": 89,
+            "title": "Internal MR",
+            "description": "MR opened from the same project.",
+            "author": {"username": "internal"},
+            "target_branch": "main",
+            "source_branch": "feat/internal",
+            "source_project_id": 100,
+            "target_project_id": 100,
+        }
+        gl_diffs = [
+            {
+                "old_path": "src/app.py",
+                "new_path": "src/app.py",
+                "new_file": False,
+                "renamed_file": False,
+                "deleted_file": False,
+                "diff": "@@ -1 +1,2 @@\n a = 1\n+b = 2\n",
+            }
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # GitHub fork (mocked gh)
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps(gh_fork_meta), stderr=""),
+                    subprocess.CompletedProcess(["gh"], 0, stdout=gh_diff, stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                res_gh = self.mod.run_triage(
+                    "https://github.com/acme/web/pull/77",
+                    output_dir=tmp_path / "gh-fork",
+                    local_repo=tmp_path,
+                )
+            gh_data = json.loads(Path(res_gh["triage_json"]).read_text(encoding="utf-8"))
+            self.assertIs(gh_data["pr"]["is_fork"], True)
+            self.assertIn("from_fork", gh_data["signals"])
+
+            # GitLab fork (mocked glab)
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(gl_fork_meta), stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(gl_diffs), stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                res_gl_fork = self.mod.run_triage(
+                    "https://gitlab.com/acme/web/-/merge_requests/88",
+                    output_dir=tmp_path / "gl-fork",
+                    local_repo=tmp_path,
+                )
+            gl_fork_data = json.loads(Path(res_gl_fork["triage_json"]).read_text(encoding="utf-8"))
+            self.assertIs(gl_fork_data["pr"]["is_fork"], True)
+            self.assertIn("from_fork", gl_fork_data["signals"])
+
+            # GitLab same-project (mocked glab)
+            with mock.patch.object(self.mod.subprocess, "run") as m_run:
+                m_run.side_effect = [
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(gl_same_meta), stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout=json.dumps(gl_diffs), stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["glab"], 0, stdout="[]", stderr=""),
+                    subprocess.CompletedProcess(["git"], 128, stdout="", stderr="not a git repo"),
+                ]
+                res_gl_same = self.mod.run_triage(
+                    "https://gitlab.com/acme/web/-/merge_requests/89",
+                    output_dir=tmp_path / "gl-same",
+                    local_repo=tmp_path,
+                )
+            gl_same_data = json.loads(Path(res_gl_same["triage_json"]).read_text(encoding="utf-8"))
+            self.assertIs(gl_same_data["pr"]["is_fork"], False)
+            self.assertNotIn("from_fork", gl_same_data["signals"])
+
+        skill_md = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("from_fork", skill_md)
 
 
 if __name__ == "__main__":
